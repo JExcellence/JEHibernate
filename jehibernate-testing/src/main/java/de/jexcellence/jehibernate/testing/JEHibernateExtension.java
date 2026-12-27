@@ -9,6 +9,7 @@ import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.extension.AfterAllCallback;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.ExtensionConfigurationException;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.ParameterContext;
 import org.junit.jupiter.api.extension.ParameterResolver;
@@ -44,6 +45,9 @@ public final class JEHibernateExtension
 
     @Override
     public void beforeAll(ExtensionContext context) {
+        if (usesDatabaseOfEnclosingClass(context)) {
+            return;
+        }
         JEHibernateTest annotation = findAnnotation(context);
         TestDatabase database = annotation.database();
 
@@ -89,6 +93,9 @@ public final class JEHibernateExtension
 
     @Override
     public void afterAll(ExtensionContext context) {
+        if (usesDatabaseOfEnclosingClass(context)) {
+            return;
+        }
         ExtensionContext.Store store = context.getStore(NAMESPACE);
         JEHibernate jeHibernate = store.get(KEY_JE, JEHibernate.class);
         if (jeHibernate != null) {
@@ -169,7 +176,21 @@ public final class JEHibernateExtension
         };
     }
 
+    /**
+     * JUnit applies the extension to {@code @Nested} classes as well. Without an annotation of their
+     * own they share the enclosing class's database, whose lifecycle they must not touch.
+     */
+    private static boolean usesDatabaseOfEnclosingClass(ExtensionContext context) {
+        return !context.getRequiredTestClass().isAnnotationPresent(JEHibernateTest.class)
+            && context.getStore(NAMESPACE).get(KEY_JE) != null;
+    }
+
     private JEHibernateTest findAnnotation(ExtensionContext context) {
-        return context.getRequiredTestClass().getAnnotation(JEHibernateTest.class);
+        JEHibernateTest annotation = context.getRequiredTestClass().getAnnotation(JEHibernateTest.class);
+        if (annotation == null) {
+            throw new ExtensionConfigurationException(
+                context.getRequiredTestClass().getName() + " must be annotated with @JEHibernateTest");
+        }
+        return annotation;
     }
 }
