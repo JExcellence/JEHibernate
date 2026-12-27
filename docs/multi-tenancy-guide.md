@@ -26,12 +26,20 @@ try (var ignored = TenantContext.open("acme")) {
 // no tenant bound — a strict resolver will throw if a query runs here
 ```
 
+`*Async` methods run as the tenant that was bound when you called them. `TransactionTemplate.executeAsync`
+uses the executor you give it; wrap that one with `TenantContext.propagating(executor)`.
+
 By default the tenant is read from `TenantContext`. Override with your own resolver:
 
 ```java
 TenantResolver fromSubdomain = () -> currentRequestSubdomain();   // e.g. "acme" from acme.app.com
 config.multiTenancy(MultiTenancyConfig.discriminator().withResolver(fromSubdomain));
 ```
+
+If your resolver reads its own thread-local, such as a request or security context, pass an executor that
+carries it over to the `*Async` threads (`JEHibernate.builder().executor(...)`).
+
+Cached repositories keep separate entries per tenant, with either kind of resolver.
 
 ## DISCRIMINATOR
 

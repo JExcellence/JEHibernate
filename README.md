@@ -20,7 +20,8 @@ for fast player lookups, and session-scoped lazy loading. It runs anywhere Hiber
 same code works in a plugin, a Spring Boot service, or a standalone application.
 
 **Runs on:** Spigot, Paper, Folia, Spring Boot, standalone Java applications.
-**Requires:** Java 17+ (virtual threads auto-enabled on 21+), Hibernate 7.x, Jakarta Persistence 3.1+.
+**Requires:** Java 17+ (virtual threads auto-enabled on 21+), Hibernate 7.x, Jakarta Persistence 3.2.
+Built with JDK 25, published as Java 17 bytecode; the core test suite passes on Java 17, 21 and 25.
 
 ---
 
@@ -35,9 +36,9 @@ dependencies {
     implementation("de.jexcellence.hibernate:jehibernate-core:4.2.0")
 
     // Pick your database driver
-    runtimeOnly("com.h2database:h2:2.4.240")          // H2 (embedded, dev/testing)
-    runtimeOnly("com.mysql:mysql-connector-j:9.3.0")  // MySQL
-    runtimeOnly("org.postgresql:postgresql:42.7.7")   // PostgreSQL
+    runtimeOnly("com.h2database:h2:2.6.260")           // H2 (embedded, dev/testing)
+    runtimeOnly("com.mysql:mysql-connector-j:9.7.0")   // MySQL
+    runtimeOnly("org.postgresql:postgresql:42.7.15")   // PostgreSQL
 }
 ```
 
@@ -112,7 +113,7 @@ players.createAsync(new PlayerData(uuid, "alice"))
     .thenAccept(found -> found.ifPresent(p ->
         System.out.println("Loaded " + p.getUsername() + " (balance " + p.getBalance() + ")")));
 
-je.close(); // on shutdown
+je.close(); // on shutdown: waits up to 10 seconds for async operations still running
 ```
 
 Every repository method has a synchronous form (`create`, `findById`, `save`, …) and an async
@@ -121,6 +122,65 @@ threads; on Java 17 they use a cached thread pool.
 
 For the full API — query builder, specifications, caching, transactions, dependency injection,
 and platform integration — see the [API reference](docs/reference.md).
+
+---
+
+## Querying
+
+```java
+var topPlayers = players.query()
+    .greaterThan("balance", 1_000)
+    .orderByDesc("balance")
+    .limit(10)
+    .list();
+```
+
+> `listAs`, `listValues` and `getPageAfter` below are on `master` and not part of 4.2.0.
+
+**Read only the columns you need.** Projections fill a record or DTO without loading entities:
+
+```java
+record Wealth(UUID id, String username, long balance) {}
+
+List<Wealth> top = players.query()
+    .orderByDesc("balance").limit(10)
+    .listAs(Wealth.class, "id", "username", "balance");
+
+List<String> names = players.query().listValues("username", String.class);
+```
+
+**Walk through large tables.** `getPage` returns a total count, but the database has to step over every
+skipped row. `getPageAfter` continues from the last row instead, so with an index on the sort column
+page 5,000 costs as much as page 1:
+
+```java
+Keyset position = null;
+do {
+    KeysetPage<PlayerData> page = players.query().orderByDesc("balance").getPageAfter(position, 500);
+    page.content().forEach(this::process);
+    position = page.next();
+} while (position != null);
+```
+
+Sort by columns that are always set: rows with `NULL` in a sort column are left out.
+
+**Avoid N+1 queries.** Use `fetch("orders")` / `fetchLeft("orders.items")` to join associations. Lazy
+associations touched inside `withSession` or `withReadOnly` are loaded for up to 32 entities at a time.
+
+### Performance
+
+Median times before and after the current changes on `master`, on a local 4-core machine with the
+databases in Docker. Expect the same direction, not the same numbers, on yours.
+
+| Operation | PostgreSQL 16 | MySQL 8.4 |
+|---|---|---|
+| `createAll`, 5,000 entities with UUID keys | 166 → 123 ms | 827 → 222 ms |
+| `updateAll`, 2,000 entities | 412 → 99 ms | 837 → 237 ms |
+| 50 rows at offset 250,000: `page().list()` → `getPageAfter` | 67 → 2.0 ms | 155 → 1.9 ms |
+| 20,000 rows: `list()` → `listAs` with 2 columns | 44 → 12 ms | 46 → 10 ms |
+
+`LongIdEntity` uses auto-increment keys, which Hibernate has to insert one row at a time. For bulk
+inserts prefer `UuidEntity` or `StringIdEntity`.
 
 ---
 
@@ -169,7 +229,8 @@ var jeh = JEHibernate.fromProperties("hibernate.properties");
 var jeh = JEHibernate.fromProperties(getDataFolder(), "database", "hibernate.properties");
 ```
 
-Place `hibernate.properties` in `src/main/resources/database/`:
+Place `hibernate.properties` in a subfolder such as `src/main/resources/database/`. Avoid the classpath
+root: Hibernate applies a `hibernate.properties` found there to every session factory in the application.
 
 ```properties
 # Database type. Supported: H2, MYSQL, MARIADB, POSTGRESQL, ORACLE, MSSQL_SERVER, SQLITE, HSQLDB
@@ -224,15 +285,19 @@ dependency needed. Size it via the builder:
 .connectionPool(5, 20)  // min 5, max 20 connections
 ```
 
+For MySQL and PostgreSQL the pool also enables the driver's statement batching
+(`rewriteBatchedStatements` / `reWriteBatchedInserts`). Set the parameter in the JDBC URL to override it.
+
 For finer control (idle timeout, leak detection, max lifetime) pass a `PoolConfig`, and inspect the
 pool at runtime via `jeHibernate.getPoolHealth()`.
 
 ### Second-Level Cache
 
-Add a JCache provider to enable Hibernate's second-level cache:
+Add `hibernate-jcache` and a JCache implementation to enable Hibernate's second-level cache:
 
 ```kotlin
 implementation("org.hibernate.orm:hibernate-jcache")
+runtimeOnly("com.github.ben-manes.caffeine:jcache:3.3.1")
 ```
 
 ```java
@@ -244,8 +309,9 @@ implementation("org.hibernate.orm:hibernate-jcache")
 ## Entity Base Classes
 
 All base classes provide automatic `createdAt` / `updatedAt` timestamps, optimistic locking via
-`@Version`, and correct `equals` / `hashCode` (safe for `HashSet` / `HashMap` even before
-persistence).
+`@Version`, and `equals` / `hashCode` based on entity type and ID. An entity without an ID equals only
+itself. Its hash code changes once an ID is assigned, so do not persist an entity while it sits in a
+`HashSet` or is a `HashMap` key.
 
 | Class | ID Type | Use Case |
 |-------|---------|----------|
@@ -318,8 +384,8 @@ Migrations own the schema (`ddl-auto` defaults to `validate`). Flyway runs befor
 | `jehibernate.pool.maximumPoolSize` | `10` | HikariCP max connections |
 | `jehibernate.pool.minimumIdle` | `2` | HikariCP min idle connections |
 
-Add `org.flywaydb:flyway-core` to the classpath to enable Flyway; omit it and migration is a silent
-no-op. Put SQL files in `src/main/resources/db/migration/V001__init.sql`, `V002__...`, etc.
+Add `org.flywaydb:flyway-core` to the classpath to enable Flyway, plus `flyway-database-postgresql` or
+`flyway-mysql` (MySQL and MariaDB) for those databases. Without `flyway-core`, migration is a silent no-op. Put SQL files in `src/main/resources/db/migration/V001__init.sql`, `V002__...`, etc.
 
 To keep the pre-4.0 `hbm2ddl.auto=update` behaviour instead of migrations:
 
@@ -342,7 +408,8 @@ try (var ignored = TenantContext.open("acme")) {
 ```
 
 Strategies: `DISCRIMINATOR` (row-level), `SCHEMA` (schema-per-tenant, shared pool), `DATABASE`
-(database-per-tenant). Full details in [docs/multi-tenancy-guide.md](docs/multi-tenancy-guide.md).
+(database-per-tenant). `*Async` calls run as the tenant bound where they were called, and cached
+repositories keep each tenant's entities apart. Full details in [docs/multi-tenancy-guide.md](docs/multi-tenancy-guide.md).
 
 ---
 
@@ -361,6 +428,25 @@ Strategies: `DISCRIMINATOR` (row-level), `SCHEMA` (schema-per-tenant, shared poo
 
 ---
 
+## Upgrading from 4.2
+
+4.3.0 changes behaviour in a few places:
+
+- Cached repositories keep separate entries per tenant.
+- The jar no longer contains `hibernate.properties` and `log4j.properties`. The former silently enabled
+  `hbm2ddl.auto=update` for other session factories in the same application. If you relied on its H2
+  defaults, supply your own file.
+- `and(field, null)` and `equalTo(field, null)` now match `NULL` columns; they used to match nothing.
+- `OptimisticLockRetry` retries as often as configured (it stopped one short) and backs off exponentially.
+- JEHibernate exceptions such as `EntityNotFoundException` thrown inside `withSession` keep their type
+  instead of being wrapped in `TransactionException`.
+- `*Async` methods of a query created with `session.query(...)` throw `IllegalStateException`, because a
+  session must not be shared between threads.
+
+The [CHANGELOG](CHANGELOG.md) lists all changes.
+
+---
+
 ## Upgrading to 4.0
 
 4.0 is a multi-module release. The key changes:
@@ -376,7 +462,7 @@ Strategies: `DISCRIMINATOR` (row-level), `SCHEMA` (schema-per-tenant, shared poo
 implementation("de.jexcellence.hibernate:JEHibernate:3.0.4")
 // after
 implementation("de.jexcellence.hibernate:jehibernate-core:4.2.0")
-implementation("org.flywaydb:flyway-core:11.1.1") // optional: enables migrations
+implementation("org.flywaydb:flyway-core:11.20.3") // optional: enables migrations
 ```
 
 See the [CHANGELOG](CHANGELOG.md) and [docs/adr/](docs/adr/) for the full migration notes.

@@ -21,7 +21,7 @@ and let the entity detach.
 
 ```java
 BigDecimal total = orderRepo.withSession(session -> {
-    ShopOrder order = session.find(ShopOrder.class, 1L);
+    ShopOrder order = session.find(ShopOrder.class, 1L).orElseThrow();
     return order.getItems().stream()          // lazy access works inside the lambda
         .map(ShopOrderItem::getPrice)
         .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -32,7 +32,7 @@ Read-only variant (no transaction, flush disabled):
 
 ```java
 List<String> products = orderRepo.withReadOnly(session -> {
-    ShopOrder order = session.find(ShopOrder.class, 1L);
+    ShopOrder order = session.find(ShopOrder.class, 1L).orElseThrow();
     return order.getItems().stream().map(ShopOrderItem::getProduct).toList();
 });
 ```
