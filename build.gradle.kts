@@ -1,11 +1,11 @@
 plugins {
     `java-library`
-    id("com.vanniktech.maven.publish") version "0.34.0" apply false
+    id("com.vanniktech.maven.publish") version "0.37.0" apply false
 }
 
 allprojects {
     group = "de.jexcellence.hibernate"
-    version = "4.2.1"
+    version = "4.3.0"
 }
 
 // ── Shared configuration for every JEHibernate module ───────────────────────
@@ -24,7 +24,7 @@ subprojects {
     extensions.configure<JavaPluginExtension> {
         toolchain {
             // Build with a modern JDK …
-            languageVersion.set(JavaLanguageVersion.of(24))
+            languageVersion.set(JavaLanguageVersion.of(25))
         }
         // Sources/Javadoc jars are produced by the com.vanniktech.maven.publish plugin for
         // publishable modules; don't also declare them here or the outputs collide.
@@ -39,6 +39,12 @@ subprojects {
 
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
+        // -PtestJava=17 runs the suite on an older runtime, to check the bytecode baseline for real.
+        providers.gradleProperty("testJava").orNull?.let { version ->
+            javaLauncher.set(project.extensions.getByType<JavaToolchainService>().launcherFor {
+                languageVersion.set(JavaLanguageVersion.of(version))
+            })
+        }
         testLogging {
             events("passed", "skipped", "failed")
             showStandardStreams = true
