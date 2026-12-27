@@ -10,7 +10,6 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.logging.Level;
 
 /** {@code /warp <name>} and {@code /setwarp <name>} */
@@ -41,17 +40,18 @@ class WarpCommand implements CommandExecutor {
 
     private void teleport(Player player, String name) {
         warps.findByKeyAsync(NAME, name)
-            .thenAccept(warp -> onMainThread(() -> teleport(player, warp)))
+            .thenAccept(found -> onMainThread(() -> found.ifPresentOrElse(
+                warp -> teleport(player, warp),
+                () -> player.sendMessage("There is no such warp."))))
             .exceptionally(error -> logFailure(name, error));
     }
 
-    private void teleport(Player player, Optional<Warp> found) {
-        World world = found.map(warp -> Bukkit.getWorld(warp.getWorld())).orElse(null);
+    private void teleport(Player player, Warp warp) {
+        World world = Bukkit.getWorld(warp.getWorld());
         if (world == null) {
-            player.sendMessage("There is no such warp.");
+            player.sendMessage("The world of this warp is not loaded.");
             return;
         }
-        Warp warp = found.get();
         player.teleport(new Location(world, warp.getX(), warp.getY(), warp.getZ()));
     }
 
