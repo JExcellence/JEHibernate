@@ -30,7 +30,8 @@ public final class QueryLogger {
 
     /**
      * Sets the slow query threshold in milliseconds.
-     * Operations exceeding this threshold are logged at WARN level.
+     * Operations exceeding this threshold are logged at WARN level. Applies to repository
+     * transactions, {@code QueryBuilder} queries, and {@link #timed(String, Supplier)}.
      *
      * @param thresholdMs the threshold in milliseconds
      */
@@ -50,18 +51,29 @@ public final class QueryLogger {
         long start = System.nanoTime();
         try {
             R result = work.get();
-            long durationMs = (System.nanoTime() - start) / 1_000_000;
-            if (durationMs > slowQueryThresholdMs) {
-                LOGGER.warn("Slow operation: {} took {}ms (threshold: {}ms)",
-                    operation, durationMs, slowQueryThresholdMs);
-            } else {
-                LOGGER.debug("Operation: {} completed in {}ms", operation, durationMs);
-            }
+            logDuration(operation, start);
             return result;
         } catch (Exception e) {
             long durationMs = (System.nanoTime() - start) / 1_000_000;
             LOGGER.error("Operation failed: {} after {}ms — {}", operation, durationMs, e.getMessage());
             throw e;
+        }
+    }
+
+    /**
+     * Logs how long an operation took: at WARN level above the slow query threshold, otherwise at
+     * DEBUG level.
+     *
+     * @param operation  a descriptive name for the operation
+     * @param startNanos the {@link System#nanoTime()} value taken when the operation started
+     */
+    public static void logDuration(String operation, long startNanos) {
+        long durationMs = (System.nanoTime() - startNanos) / 1_000_000;
+        long threshold = slowQueryThresholdMs;
+        if (durationMs > threshold) {
+            LOGGER.warn("Slow operation: {} took {}ms (threshold: {}ms)", operation, durationMs, threshold);
+        } else {
+            LOGGER.debug("Operation: {} completed in {}ms", operation, durationMs);
         }
     }
 

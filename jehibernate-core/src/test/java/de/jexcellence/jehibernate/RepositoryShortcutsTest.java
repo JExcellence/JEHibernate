@@ -50,15 +50,15 @@ class ProductRepository extends AbstractCrudRepository<Product, Long> {
 }
 
 /**
- * Tests for Java 24 features:
+ * Tests for the repository shortcuts, paging and exception mapping:
  * - findByIdOrThrow
  * - findByIdOrCreate
  * - createOrUpdate
  * - findAllMatching
  * - PageResult
- * - Pattern matching exception handling
+ * - Exception mapping
  */
-public class Java24FeaturesTest {
+public class RepositoryShortcutsTest {
     
     private JEHibernate jeHibernate;
     private ProductRepository productRepo;
@@ -68,7 +68,7 @@ public class Java24FeaturesTest {
         jeHibernate = JEHibernate.builder()
             .configuration(config -> config
                 .database(DatabaseType.H2)
-                .url("jdbc:h2:mem:java24test;DB_CLOSE_DELAY=-1")
+                .url("jdbc:h2:mem:shortcutstest;DB_CLOSE_DELAY=-1")
                 .credentials("sa", "")
                 .ddlAuto("create-drop")
                 .showSql(false))

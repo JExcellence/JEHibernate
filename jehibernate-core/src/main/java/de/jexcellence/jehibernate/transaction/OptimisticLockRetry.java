@@ -2,18 +2,22 @@ package de.jexcellence.jehibernate.transaction;
 
 import de.jexcellence.jehibernate.exception.OptimisticLockRetryException;
 import jakarta.persistence.OptimisticLockException;
+import org.hibernate.StaleStateException;
+import org.hibernate.exception.LockAcquisitionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 
 /**
  * Utility class for handling optimistic locking conflicts with automatic retry logic.
  * <p>
  * This class provides methods to execute operations that may encounter optimistic lock
- * exceptions, automatically retrying with exponential backoff until success or maximum
- * retries are reached.
+ * exceptions, automatically retrying until success or until the maximum number of retries is
+ * reached. The wait doubles with every retry and is randomised, so that competing writers do not
+ * collide again in lockstep.
  * <p>
  * Handles exceptions that Hibernate wraps around optimistic lock failures, including:
  * <ul>
@@ -56,6 +60,7 @@ public final class OptimisticLockRetry {
     private static final Logger LOGGER = LoggerFactory.getLogger(OptimisticLockRetry.class);
     private static final int DEFAULT_MAX_RETRIES = 3;
     private static final Duration DEFAULT_BACKOFF = Duration.ofMillis(100);
+    private static final int MAX_BACKOFF_DOUBLINGS = 10;
 
     private OptimisticLockRetry() {
     }
@@ -65,31 +70,33 @@ public final class OptimisticLockRetry {
      *
      * @param <T>           the return type of the operation
      * @param operation     the operation to execute
-     * @param maxRetries    the maximum number of retry attempts
-     * @param backoff       the initial backoff duration (multiplied by attempt number)
+     * @param maxRetries    how often to retry after the first attempt fails; {@code 0} disables retrying
+     * @param backoff       the initial backoff, doubled for every further retry
      * @param retryDeadlock whether to also retry on deadlock/lock acquisition failures
      * @return the result of the operation
      * @throws OptimisticLockRetryException if all retry attempts are exhausted
      */
     public static <T> T execute(Supplier<T> operation, int maxRetries, Duration backoff, boolean retryDeadlock) {
-        int attempt = 0;
+        int retries = 0;
         while (true) {
             try {
                 return operation.get();
             } catch (RuntimeException e) {
-                if (isRetryable(e, retryDeadlock)) {
-                    if (++attempt >= maxRetries) {
-                        throw new OptimisticLockRetryException(
-                            "Failed after " + maxRetries + " retries due to: " + extractCauseType(e), e
-                        );
-                    }
-                    Duration sleepDuration = backoff.multipliedBy(attempt);
-                    LOGGER.debug("Retryable conflict detected (attempt {}/{}), backing off {}ms: {}",
-                        attempt, maxRetries, sleepDuration.toMillis(), extractCauseType(e));
-                    sleep(sleepDuration);
-                } else {
+                Throwable conflict = findConflict(e, retryDeadlock);
+                if (conflict == null) {
                     throw e;
                 }
+                String conflictType = conflict.getClass().getSimpleName();
+                if (retries >= maxRetries) {
+                    throw new OptimisticLockRetryException(
+                        "Failed after " + retries + " retries due to: " + conflictType, e
+                    );
+                }
+                retries++;
+                long waitMillis = backoffMillis(backoff, retries);
+                LOGGER.debug("{} detected (retry {}/{}), backing off {}ms",
+                    conflictType, retries, maxRetries, waitMillis);
+                sleep(waitMillis);
             }
         }
     }
@@ -99,8 +106,8 @@ public final class OptimisticLockRetry {
      *
      * @param <T>        the return type of the operation
      * @param operation  the operation to execute
-     * @param maxRetries the maximum number of retry attempts
-     * @param backoff    the initial backoff duration (multiplied by attempt number)
+     * @param maxRetries how often to retry after the first attempt fails; {@code 0} disables retrying
+     * @param backoff    the initial backoff, doubled for every further retry
      * @return the result of the operation
      * @throws OptimisticLockRetryException if all retry attempts are exhausted
      */
@@ -150,45 +157,29 @@ public final class OptimisticLockRetry {
     }
 
     /**
-     * Checks whether the given exception (or any exception in its cause chain)
-     * is a retryable optimistic lock or deadlock conflict.
+     * Returns the first optimistic-lock (or, if requested, deadlock) conflict in the cause chain, or
+     * {@code null} if the failure has another reason and must not be retried.
      */
-    private static boolean isRetryable(Throwable throwable, boolean includeDeadlock) {
-        Throwable current = throwable;
-        while (current != null) {
-            String className = current.getClass().getName();
+    private static Throwable findConflict(Throwable throwable, boolean includeDeadlock) {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
             if (current instanceof OptimisticLockException
-                || className.equals("org.hibernate.StaleObjectStateException")
-                || className.equals("org.hibernate.StaleStateException")) {
-                return true;
+                || current instanceof StaleStateException
+                || (includeDeadlock && current instanceof LockAcquisitionException)) {
+                return current;
             }
-            if (includeDeadlock && className.equals("org.hibernate.exception.LockAcquisitionException")) {
-                return true;
-            }
-            current = current.getCause();
         }
-        return false;
+        return null;
     }
 
-    private static String extractCauseType(Throwable throwable) {
-        if (throwable == null) {
-            return "UnknownException";
-        }
-        Throwable current = throwable;
-        while (current != null) {
-            if (current instanceof OptimisticLockException
-                || current.getClass().getName().contains("Stale")
-                || current.getClass().getName().contains("LockAcquisition")) {
-                return current.getClass().getSimpleName();
-            }
-            current = current.getCause();
-        }
-        return throwable.getClass().getSimpleName();
+    /** Exponential backoff with jitter: between 50% and 100% of {@code backoff * 2^(retry - 1)}. */
+    private static long backoffMillis(Duration backoff, int retry) {
+        long ceiling = backoff.toMillis() << Math.min(retry - 1, MAX_BACKOFF_DOUBLINGS);
+        return ThreadLocalRandom.current().nextLong(ceiling / 2, ceiling + 1);
     }
 
-    private static void sleep(Duration duration) {
+    private static void sleep(long millis) {
         try {
-            Thread.sleep(duration.toMillis());
+            Thread.sleep(millis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new OptimisticLockRetryException("Interrupted during retry backoff", e);

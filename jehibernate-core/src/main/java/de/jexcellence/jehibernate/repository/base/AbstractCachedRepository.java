@@ -1,51 +1,57 @@
 package de.jexcellence.jehibernate.repository.base;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.CacheLoader;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
-import de.jexcellence.jehibernate.entity.base.Identifiable;
-import de.jexcellence.jehibernate.repository.query.Specification;
+import de.jexcellence.jehibernate.transaction.TransactionTemplate;
+import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 /**
- * Abstract cached repository providing dual-layer caching (by ID and by custom key)
- * on top of {@link AbstractCrudRepository}.
- * <p>
- * <b>Caching Strategy:</b>
+ * Repository with an in-memory entity cache, looked up by ID or by a second, unique key such as a
+ * player name, on top of {@link AbstractCrudRepository}.
  * <ul>
- *   <li><b>Cache-Aside</b> on reads — check cache first, miss routes to DB, result is cached.
- *       Uses Caffeine's {@code get(key, loader)} for thundering herd protection: concurrent
- *       misses for the same key coalesce into a single DB query.</li>
- *   <li><b>Write-Through</b> on mutations — every create/update/save writes to DB first,
- *       then updates the cache. Deletes evict before DB write.</li>
- *   <li><b>Stale-While-Revalidate</b> (optional) — when {@code refreshAfterWrite} is set,
- *       expired entries serve stale data immediately while triggering a background reload.
- *       Users never block on cache revalidation.</li>
- *   <li><b>TTL Jitter</b> — expiration times include random jitter (up to 10% of TTL)
- *       to prevent thundering herd from mass expiry after bulk preload.</li>
+ *   <li><b>One copy per entity.</b> Entities are cached by ID; the key only maps to an ID. Both lookups
+ *       therefore return the same state, and an entity whose key changed is no longer found under its
+ *       old key.</li>
+ *   <li><b>Reads</b> load missing entities from the database. Concurrent misses for the same ID or key
+ *       share one query.</li>
+ *   <li><b>Writes</b> go to the database first and then update the cache. If a write fails, the entity
+ *       is evicted, so that a retry (e.g. after an optimistic lock conflict) reads the current row.</li>
+ *   <li><b>Stale-while-revalidate</b> (optional): with {@code refreshAfterWrite}, an old entry is still
+ *       served while it is reloaded in the background.</li>
+ *   <li><b>Multi-tenancy:</b> entries are kept per tenant.</li>
  * </ul>
  * <p>
- * <b>Cache Contract:</b>
- * <ul>
- *   <li>Staleness window: configurable via TTL (default 30 minutes)</li>
- *   <li>Invalidation: automatic on all mutation paths (create, update, save, delete)</li>
- *   <li>Cold start: use {@link #preload()} or {@link #preload(int)} to warm the cache</li>
- *   <li>Consistency: eventual — a short window exists between DB write and cache update</li>
- * </ul>
+ * The cache does not see changes made elsewhere, i.e. by other servers, by plain SQL or in
+ * {@code withSession}. Such changes become visible when the entry expires (30 minutes by default) or
+ * is evicted. Cached instances are shared between callers; do not modify one without saving it.
  *
- * @param <T>  the entity type (should implement {@link Identifiable})
+ * @param <T>  the entity type
  * @param <I>  the ID type
  * @param <K>  the cache key type
  * @since 1.0
@@ -54,10 +60,21 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
 
     private static final Logger LOGGER = LoggerFactory.getLogger(AbstractCachedRepository.class);
 
-    private final Cache<K, T> keyCache;
-    private final Cache<I, T> idCache;
+    private final LoadingCache<TenantKey<I>, CachedEntity<T, K>> entities;
+    private final Cache<TenantKey<K>, I> idsByKey;
     private final Function<T, K> keyExtractor;
-    private final Function<T, I> idExtractor;
+
+    /** {@code tenant} is {@code null} without multi-tenancy. */
+    private record TenantKey<V>(Object tenant, V value) {
+    }
+
+    /**
+     * {@code keys} are the keys this state may be looked up by: the extracted one and the one it was
+     * queried with, which can differ under a case-insensitive collation. Every write replaces the
+     * whole record, which is what invalidates outdated keys.
+     */
+    private record CachedEntity<E, Q>(E entity, Set<Q> keys) {
+    }
 
     /**
      * Cache configuration record.
@@ -67,8 +84,8 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
      * @param expireAfterAccess if true, TTL resets on each access; if false, TTL is from write time
      * @param refreshAfterWrite if non-null, enables stale-while-revalidate: expired entries serve
      *                          stale data immediately while reloading in the background
-     * @param jitterPercent     percentage of TTL to add as random jitter (0-50, default 10).
-     *                          Prevents thundering herd from mass expiry after preload.
+     * @param jitterPercent     how far the TTL of each entry randomly deviates from {@code expiration}
+     *                          (0-50, default 10), so that preloaded entries do not all expire at once
      */
     public record CacheConfig(
         Duration expiration,
@@ -128,10 +145,8 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
     ) {
         super(executorService, entityManagerFactory, entityClass);
         this.keyExtractor = keyExtractor;
-        this.idExtractor = createIdExtractor(entityClass);
-        Duration jitteredExpiration = applyJitter(config.expiration(), config.jitterPercent());
-        this.keyCache = buildCache(config, jitteredExpiration);
-        this.idCache = buildCache(config, jitteredExpiration);
+        this.entities = buildEntityCache(config);
+        this.idsByKey = this.<TenantKey<K>, I>cacheBuilder(config).build();
         logCacheInit(config);
     }
 
@@ -175,10 +190,8 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
     ) {
         super(executorService, entityManagerFactory);   // entity class resolved by reflection
         this.keyExtractor = keyExtractor;
-        this.idExtractor = createIdExtractor(this.entityClass);
-        Duration jitteredExpiration = applyJitter(config.expiration(), config.jitterPercent());
-        this.keyCache = buildCache(config, jitteredExpiration);
-        this.idCache = buildCache(config, jitteredExpiration);
+        this.entities = buildEntityCache(config);
+        this.idsByKey = this.<TenantKey<K>, I>cacheBuilder(config).build();
         logCacheInit(config);
     }
 
@@ -189,101 +202,146 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
             config.refreshAfterWrite() != null ? config.refreshAfterWrite() : "disabled");
     }
 
-    @SuppressWarnings("unchecked")
-    private <C, V> Cache<C, V> buildCache(CacheConfig config, Duration jitteredExpiration) {
-        Caffeine<Object, Object> builder = Caffeine.newBuilder()
-            .maximumSize(config.maxSize())
-            .recordStats();
-
-        if (config.expireAfterAccess()) {
-            builder.expireAfterAccess(jitteredExpiration);
-        } else {
-            builder.expireAfterWrite(jitteredExpiration);
-        }
-
-        // Stale-while-revalidate: serve stale, reload async
-        if (config.refreshAfterWrite() != null && !config.expireAfterAccess()) {
+    private LoadingCache<TenantKey<I>, CachedEntity<T, K>> buildEntityCache(CacheConfig config) {
+        Caffeine<TenantKey<I>, CachedEntity<T, K>> builder = cacheBuilder(config);
+        if (config.refreshAfterWrite() != null) {
             builder.refreshAfterWrite(config.refreshAfterWrite());
         }
+        return builder.build(new CacheLoader<>() {
+            @Override
+            public CachedEntity<T, K> load(TenantKey<I> key) {
+                throw new UnsupportedOperationException("Entities are loaded by findById and findByKey");
+            }
 
-        return (Cache<C, V>) builder.build();
+            @Override
+            public CompletableFuture<CachedEntity<T, K>> asyncReload(
+                TenantKey<I> key, CachedEntity<T, K> oldValue, Executor executor) {
+                return reloadInBackground(key, executor);
+            }
+        });
     }
 
-    // --- Overridden CRUD methods with cache maintenance (Write-Through) ---
+    @SuppressWarnings("unchecked")
+    private <C, V> Caffeine<C, V> cacheBuilder(CacheConfig config) {
+        long ttlNanos = config.expiration().toNanos();
+        long jitterNanos = ttlNanos / 100 * config.jitterPercent();
+        BiFunction<C, V, Duration> ttl = (key, value) -> Duration.ofNanos(
+            ttlNanos + ThreadLocalRandom.current().nextLong(-jitterNanos, jitterNanos + 1));
+
+        return (Caffeine<C, V>) Caffeine.newBuilder()
+            .maximumSize(config.maxSize())
+            .executor(executorService)
+            .expireAfter((Expiry<Object, Object>) (Expiry<?, ?>)
+                (config.expireAfterAccess() ? Expiry.accessing(ttl) : Expiry.writing(ttl)))
+            .recordStats();
+    }
+
+    /**
+     * Reloads an entity in the background. Called on the thread that read the entry: opening the
+     * session here binds it to that caller's tenant, which the executor thread would not know.
+     */
+    private CompletableFuture<CachedEntity<T, K>> reloadInBackground(TenantKey<I> key, Executor executor) {
+        EntityManager em = entityManagerFactory.createEntityManager();
+        try {
+            return CompletableFuture.supplyAsync(() -> {
+                try (em) {
+                    TransactionTemplate.markReadOnly(em);
+                    T current = TransactionTemplate.inTransaction(em, open -> open.find(entityClass, key.value()));
+                    if (current == null) {
+                        return null;
+                    }
+                    indexKey(key.tenant(), current, key.value());
+                    return cached(current);
+                }
+            }, executor);
+        } catch (RejectedExecutionException e) {
+            em.close();
+            throw e;
+        }
+    }
+
+    // --- Overridden CRUD methods with cache maintenance ---
 
     @Override
     public Optional<T> findById(I id) {
-        // Caffeine's get() coalesces concurrent misses for the same key (thundering herd protection)
-        T result = idCache.get(id, k -> super.findById(k).orElse(null));
-        if (result != null) {
-            // Cross-populate key cache
-            K key = keyExtractor.apply(result);
-            if (key != null) {
-                keyCache.put(key, result);
-            }
-            return Optional.of(result);
+        TenantKey<I> cacheKey = tenantKey(id);
+        boolean[] loaded = new boolean[1];
+        CachedEntity<T, K> hit = entities.get(cacheKey, key -> {
+            loaded[0] = true;
+            return super.findById(id).map(this::cached).orElse(null);
+        });
+        if (hit == null) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        if (loaded[0]) {
+            indexKey(cacheKey.tenant(), hit.entity(), id);
+        }
+        return Optional.of(hit.entity());
     }
 
     @Override
     public T create(T entity) {
-        T created = super.create(entity);
-        cacheEntity(created);
-        return created;
+        return writeThrough(entity, super::create);
     }
 
     @Override
-    public List<T> createAll(Collection<T> entities) {
-        List<T> created = super.createAll(entities);
-        created.forEach(this::cacheEntity);
-        return created;
+    public List<T> createAll(Collection<T> newEntities) {
+        return writeAllThrough(newEntities, super::createAll);
     }
 
     @Override
     public T update(T entity) {
-        T updated = super.update(entity);
-        cacheEntity(updated);
-        return updated;
+        return writeThrough(entity, super::update);
     }
 
     @Override
-    public List<T> updateAll(Collection<T> entities) {
-        List<T> updated = super.updateAll(entities);
-        updated.forEach(this::cacheEntity);
-        return updated;
+    public List<T> updateAll(Collection<T> changedEntities) {
+        return writeAllThrough(changedEntities, super::updateAll);
     }
 
     @Override
     public T save(T entity) {
-        T saved = super.save(entity);
-        cacheEntity(saved);
-        return saved;
+        return writeThrough(entity, super::save);
     }
 
     @Override
-    public List<T> saveAll(Collection<T> entities) {
-        List<T> saved = super.saveAll(entities);
-        saved.forEach(this::cacheEntity);
-        return saved;
+    public List<T> saveAll(Collection<T> changedEntities) {
+        return writeAllThrough(changedEntities, super::saveAll);
     }
+
+    @Override
+    public T refresh(T entity) {
+        return writeThrough(entity, super::refresh);
+    }
+
+    // Deletes evict afterwards: evicting first would let a concurrent read put the row back into the
+    // cache before the delete commits.
 
     @Override
     public void delete(I id) {
-        evictById(id);
-        super.delete(id);
+        try {
+            super.delete(id);
+        } finally {
+            evictById(id);
+        }
     }
 
     @Override
     public void deleteEntity(T entity) {
-        evict(entity);
-        super.deleteEntity(entity);
+        try {
+            super.deleteEntity(entity);
+        } finally {
+            evict(entity);
+        }
     }
 
     @Override
     public void deleteAll(Collection<I> ids) {
-        ids.forEach(this::evictById);
-        super.deleteAll(ids);
+        try {
+            super.deleteAll(ids);
+        } finally {
+            ids.forEach(this::evictById);
+        }
     }
 
     // --- Cache-specific query methods ---
@@ -292,25 +350,55 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
      * Find an entity by its cache key (memory-only lookup, no DB fallback).
      */
     public Optional<T> findByKey(K key) {
-        return Optional.ofNullable(keyCache.getIfPresent(key));
+        I id = idsByKey.getIfPresent(tenantKey(key));
+        return id == null ? Optional.empty() : cachedUnderKey(id, key);
     }
 
     /**
-     * Find an entity by its cache key with DB fallback.
-     * Uses Caffeine's coalescing loader to prevent thundering herd.
+     * Find an entity by its cache key with DB fallback. Concurrent misses for the same key share one
+     * query.
+     *
+     * @param queryAttribute the entity attribute holding the key
+     * @param key            the key
      */
     public Optional<T> findByKey(String queryAttribute, K key) {
-        // Caffeine's get() coalesces concurrent misses for the same key
-        T result = keyCache.get(key, k -> query().and(queryAttribute, k).first().orElse(null));
-        if (result != null) {
-            // Cross-populate ID cache
-            I id = idExtractor.apply(result);
-            if (id != null) {
-                idCache.put(id, result);
-            }
-            return Optional.of(result);
+        TenantKey<K> cacheKey = tenantKey(key);
+        I id = idsByKey.get(cacheKey, k -> loadByKey(queryAttribute, k));
+        if (id == null) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        Optional<T> cached = cachedUnderKey(id, key);
+        if (cached.isPresent()) {
+            return cached;
+        }
+        // The entity was evicted or rewritten since the key was indexed: ask the database.
+        idsByKey.asMap().remove(cacheKey, id);
+        id = idsByKey.get(cacheKey, k -> loadByKey(queryAttribute, k));
+        return id == null ? Optional.empty() : findById(id);
+    }
+
+    /**
+     * Runs inside {@code idsByKey}'s loader and writes to {@code entities}. The reverse nesting must not
+     * exist anywhere in this class, or two threads could wait for each other's cache entry.
+     */
+    private I loadByKey(String queryAttribute, TenantKey<K> cacheKey) {
+        T entity = query().and(queryAttribute, cacheKey.value()).first().orElse(null);
+        if (entity == null) {
+            return null;
+        }
+        I id = idOf(entity);
+        K extracted = keyExtractor.apply(entity);
+        Set<K> keys = extracted == null || extracted.equals(cacheKey.value())
+            ? Set.of(cacheKey.value())
+            : Set.of(cacheKey.value(), extracted);
+        entities.put(new TenantKey<>(cacheKey.tenant(), id), new CachedEntity<>(entity, keys));
+        return id;
+    }
+
+    private Optional<T> cachedUnderKey(I id, K key) {
+        return Optional.ofNullable(entities.getIfPresent(tenantKey(id)))
+            .filter(hit -> hit.keys().contains(key))
+            .map(CachedEntity::entity);
     }
 
     public CompletableFuture<Optional<T>> findByKeyAsync(String queryAttribute, K key) {
@@ -332,32 +420,36 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
 
     public void evict(T entity) {
         K key = keyExtractor.apply(entity);
-        if (key != null) keyCache.invalidate(key);
-        I id = idExtractor.apply(entity);
-        if (id != null) idCache.invalidate(id);
+        if (key != null) {
+            idsByKey.invalidate(tenantKey(key));
+        }
+        I id = idOf(entity);
+        if (id != null) {
+            evictById(id);
+        }
     }
 
     public void evictById(I id) {
-        T cached = idCache.getIfPresent(id);
-        if (cached != null) {
-            K key = keyExtractor.apply(cached);
-            if (key != null) keyCache.invalidate(key);
+        TenantKey<I> cacheKey = tenantKey(id);
+        CachedEntity<T, K> removed = entities.asMap().remove(cacheKey);
+        if (removed != null) {
+            removed.keys().forEach(key -> idsByKey.invalidate(tenantKey(key)));
         }
-        idCache.invalidate(id);
     }
 
     public void evictByKey(K key) {
-        T cached = keyCache.getIfPresent(key);
-        if (cached != null) {
-            I id = idExtractor.apply(cached);
-            if (id != null) idCache.invalidate(id);
+        I id = idsByKey.asMap().remove(tenantKey(key));
+        if (id != null) {
+            entities.invalidate(tenantKey(id));
         }
-        keyCache.invalidate(key);
     }
 
+    /**
+     * Clears the cache, for all tenants.
+     */
     public void evictAll() {
-        keyCache.invalidateAll();
-        idCache.invalidateAll();
+        idsByKey.invalidateAll();
+        entities.invalidateAll();
         LOGGER.debug("All caches cleared for {}", getEntityClass().getSimpleName());
     }
 
@@ -396,28 +488,54 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
 
     // --- Cache inspection & monitoring ---
 
+    /**
+     * @return the current tenant's cached entities by key
+     */
     public Map<K, T> getCachedByKey() {
-        return Map.copyOf(keyCache.asMap());
+        Map<K, T> byKey = new HashMap<>();
+        getCachedById().values().forEach(entity -> {
+            K key = keyExtractor.apply(entity);
+            if (key != null) {
+                byKey.put(key, entity);
+            }
+        });
+        return Collections.unmodifiableMap(byKey);
     }
 
+    /**
+     * @return the current tenant's cached entities by ID
+     */
     public Map<I, T> getCachedById() {
-        return Map.copyOf(idCache.asMap());
+        Object tenant = currentTenant();
+        Map<I, T> byId = new HashMap<>();
+        entities.asMap().forEach((key, hit) -> {
+            if (Objects.equals(tenant, key.tenant())) {
+                byId.put(key.value(), hit.entity());
+            }
+        });
+        return Collections.unmodifiableMap(byId);
     }
 
+    /**
+     * @return the approximate number of cached keys, across all tenants
+     */
     public long getCacheSize() {
-        return keyCache.estimatedSize();
+        return idsByKey.estimatedSize();
     }
 
+    /**
+     * @return the approximate number of cached entities, across all tenants
+     */
     public long getIdCacheSize() {
-        return idCache.estimatedSize();
+        return entities.estimatedSize();
     }
 
     public CacheStats getKeyCacheStats() {
-        return keyCache.stats();
+        return idsByKey.stats();
     }
 
     public CacheStats getIdCacheStats() {
-        return idCache.stats();
+        return entities.stats();
     }
 
     /**
@@ -427,59 +545,76 @@ public abstract class AbstractCachedRepository<T, I, K> extends AbstractCrudRepo
      * Logs: hit rate, hit/miss counts, eviction count, and cache size.
      */
     public void logCacheStats() {
-        CacheStats keyStats = keyCache.stats();
-        CacheStats idStats = idCache.stats();
+        CacheStats keyStats = idsByKey.stats();
+        CacheStats idStats = entities.stats();
         LOGGER.info("Cache stats for {} — " +
                 "keyCache: hitRate={}, hits={}, misses={}, evictions={}, size={} | " +
                 "idCache: hitRate={}, hits={}, misses={}, evictions={}, size={}",
             getEntityClass().getSimpleName(),
             String.format("%.1f%%", keyStats.hitRate() * 100),
             keyStats.hitCount(), keyStats.missCount(), keyStats.evictionCount(),
-            keyCache.estimatedSize(),
+            idsByKey.estimatedSize(),
             String.format("%.1f%%", idStats.hitRate() * 100),
             idStats.hitCount(), idStats.missCount(), idStats.evictionCount(),
-            idCache.estimatedSize());
+            entities.estimatedSize());
     }
 
     // --- Internal ---
 
-    private void cacheEntity(T entity) {
-        K key = keyExtractor.apply(entity);
-        if (key != null) {
-            keyCache.put(key, entity);
-        }
-        I id = idExtractor.apply(entity);
-        if (id != null) {
-            idCache.put(id, entity);
+    private T writeThrough(T entity, UnaryOperator<T> write) {
+        try {
+            T written = write.apply(entity);
+            cacheEntity(written);
+            return written;
+        } catch (RuntimeException e) {
+            evict(entity);
+            throw e;
         }
     }
 
-    /**
-     * Applies random jitter to a TTL duration to prevent thundering herd from mass expiry.
-     * For example, 30 minutes with 10% jitter produces 27-33 minutes.
-     */
-    private static Duration applyJitter(Duration base, int jitterPercent) {
-        if (jitterPercent <= 0) return base;
-        long baseMillis = base.toMillis();
-        long jitterRange = baseMillis * jitterPercent / 100;
-        long jitter = ThreadLocalRandom.current().nextLong(-jitterRange, jitterRange + 1);
-        return Duration.ofMillis(Math.max(1000, baseMillis + jitter)); // minimum 1 second
+    private List<T> writeAllThrough(Collection<T> written, Function<Collection<T>, List<T>> write) {
+        try {
+            List<T> result = write.apply(written);
+            result.forEach(this::cacheEntity);
+            return result;
+        } catch (RuntimeException e) {
+            written.forEach(this::evict);
+            throw e;
+        }
+    }
+
+    private void cacheEntity(T entity) {
+        I id = idOf(entity);
+        if (id != null) {
+            TenantKey<I> cacheKey = tenantKey(id);
+            entities.put(cacheKey, cached(entity));
+            indexKey(cacheKey.tenant(), entity, id);
+        }
+    }
+
+    private CachedEntity<T, K> cached(T entity) {
+        K key = keyExtractor.apply(entity);
+        return new CachedEntity<>(entity, key == null ? Set.of() : Set.of(key));
+    }
+
+    private void indexKey(Object tenant, T entity, I id) {
+        K key = keyExtractor.apply(entity);
+        if (key != null) {
+            idsByKey.put(new TenantKey<>(tenant, key), id);
+        }
     }
 
     @SuppressWarnings("unchecked")
-    private Function<T, I> createIdExtractor(Class<T> entityClass) {
-        if (Identifiable.class.isAssignableFrom(entityClass)) {
-            return entity -> ((Identifiable<I>) entity).getId();
-        }
-        LOGGER.warn("Entity {} does not implement Identifiable — using reflection for ID extraction. " +
-            "Consider implementing Identifiable<I> for better performance.", entityClass.getName());
-        return entity -> {
-            try {
-                var method = entity.getClass().getMethod("getId");
-                return (I) method.invoke(entity);
-            } catch (Exception e) {
-                return null;
-            }
-        };
+    private I idOf(T entity) {
+        return (I) identifierOf(entity);
+    }
+
+    private <V> TenantKey<V> tenantKey(V value) {
+        return new TenantKey<>(currentTenant(), value);
+    }
+
+    private Object currentTenant() {
+        var resolver = entityManagerFactory.unwrap(SessionFactoryImplementor.class).getCurrentTenantIdentifierResolver();
+        return resolver == null ? null : resolver.resolveCurrentTenantIdentifier();
     }
 }

@@ -3,6 +3,7 @@ package de.jexcellence.testfixture;
 import de.jexcellence.jehibernate.core.JEHibernate;
 import de.jexcellence.jehibernate.testing.Fixtures;
 import de.jexcellence.jehibernate.testing.JEHibernateTest;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,5 +38,14 @@ class H2JEHibernateExtensionTest {
         Fixtures.persist(jeHibernate.getEntityManagerFactory(), new FixtureUser("dave"));
         var repo = jeHibernate.repositories().get(FixtureUserRepository.class);
         assertThat(repo.count()).isEqualTo(1);
+    }
+
+    @Nested
+    class NestedTests {
+
+        @Test
+        void shareTheDatabaseOfTheEnclosingClass(JEHibernate jeHibernate) {
+            assertThat(jeHibernate.repositories().get(FixtureUserRepository.class).count()).isZero();
+        }
     }
 }

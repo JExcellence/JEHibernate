@@ -18,13 +18,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # JDK 21 runs Gradle; the Java 24 toolchain is auto-provisioned via the foojay
-      # resolver configured in settings.gradle.kts.
-      - name: Set up JDK 21
+      # Runs Gradle and serves as the Java 25 toolchain.
+      - name: Set up JDK 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 25
           cache: gradle
 
       - name: Set up Gradle

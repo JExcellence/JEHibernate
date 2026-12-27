@@ -62,7 +62,6 @@ import java.util.UUID;
  * than the 36-character string representation.
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see BaseEntity
  * @see LongIdEntity

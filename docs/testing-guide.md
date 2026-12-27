@@ -4,8 +4,8 @@ The `jehibernate-testing` module provides JUnit 5 support for testing repositori
 (fast, no Docker) or a real database via Testcontainers.
 
 ```kotlin
-testImplementation("de.jexcellence.hibernate:jehibernate-testing:4.0.0")
-testRuntimeOnly("org.postgresql:postgresql:42.7.7")   // the driver for your chosen container
+testImplementation("de.jexcellence.hibernate:jehibernate-testing:4.2.0")
+testRuntimeOnly("org.postgresql:postgresql:42.7.15")   // the driver for your chosen container
 ```
 
 ## `@JEHibernateTest`
@@ -40,6 +40,8 @@ Reset runs after every test method (FK-aware, via Hibernate's `SchemaManager`), 
 from a clean database — no state leak across a large suite. `ROLLBACK_TX` is not supported with
 JEHibernate's per-operation repositories and falls back to `TRUNCATE_ALL` (logged).
 
+`@Nested` test classes share the database of the enclosing class.
+
 ## Testcontainers
 
 ```java
@@ -72,7 +74,20 @@ User admin = TestEntities.aUser().withRole("ADMIN").persist(emf);
 
 ## Spring Boot test slice
 
-A `@JEHibernateRepositoryTest` slice analogous to Spring's `@DataJpaTest` is **deferred** until the
-`jehibernate-spring-boot` auto-configuration is built — a slice needs that auto-config to bootstrap
-JEHibernate inside a Spring `ApplicationContext`. For non-Spring repository tests, `@JEHibernateTest`
-covers the same need today.
+`@JEHibernateRepositoryTest` from `jehibernate-spring-boot` works like Spring's `@DataJpaTest`: it starts a
+small context with only the `DataSource` and JEHibernate auto-configuration.
+
+```java
+@JEHibernateRepositoryTest(scanPackages = "com.example.domain")
+class UserRepositoryTest {
+
+    @Autowired JEHibernate jeHibernate;
+
+    @Test
+    void persists() {
+        var repo = jeHibernate.repositories().get(UserRepository.class);
+        repo.create(new User("alice"));
+        assertThat(repo.count()).isEqualTo(1);
+    }
+}
+```

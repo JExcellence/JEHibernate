@@ -37,12 +37,21 @@ List<Number> revs     = Audit.getRevisionNumbers(emf, Account.class, accountId);
 JEHibernateRevisionEntity info = Audit.getRevisionInfo(emf, revs.get(0));     // user, timestamp, tenant
 ```
 
-Roll back by re-saving an old state:
+The revision that deleted an entity has no state, so it appears in `getRevisionNumbers` but not in
+`getRevisions`.
+
+To restore an old state, copy its values into the current entity:
+
 ```java
 List<Account> history = Audit.getRevisions(emf, Account.class, id);
 Account previous = history.get(history.size() - 2);   // state before the last change
-accountRepo.update(previous);                          // writes a new revision restoring it
+
+Account current = accountRepo.findByIdOrThrow(id);
+current.setBalance(previous.getBalance());
+accountRepo.update(current);                           // recorded as a new revision
 ```
+
+Saving `previous` itself fails with an optimistic lock conflict, because it carries an old version number.
 
 ## What each revision records
 

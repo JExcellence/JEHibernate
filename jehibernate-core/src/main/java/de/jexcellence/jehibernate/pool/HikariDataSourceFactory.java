@@ -4,8 +4,10 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.HikariPoolMXBean;
 import de.jexcellence.jehibernate.config.DatabaseConfig;
+import de.jexcellence.jehibernate.config.DatabaseType;
 
 import javax.sql.DataSource;
+import java.util.Map;
 
 /**
  * Builds and inspects the HikariCP {@link DataSource} that JEHibernate owns.
@@ -20,11 +22,30 @@ import javax.sql.DataSource;
  */
 public final class HikariDataSourceFactory {
 
+    /**
+     * Without these, Connector/J parses every statement anew and sends a JDBC batch as one round trip
+     * per row.
+     */
+    private static final Map<String, String> MYSQL_DRIVER_DEFAULTS = Map.of(
+        "cachePrepStmts", "true",
+        "prepStmtCacheSize", "250",
+        "prepStmtCacheSqlLimit", "2048",
+        "rewriteBatchedStatements", "true"
+    );
+
+    /** Lets pgjdbc merge a batch of inserts into multi-row {@code VALUES} statements. */
+    private static final Map<String, String> POSTGRESQL_DRIVER_DEFAULTS = Map.of(
+        "reWriteBatchedInserts", "true"
+    );
+
     private HikariDataSourceFactory() {
     }
 
     /**
      * Creates a configured {@link HikariDataSource} from the database and pool settings.
+     * <p>
+     * For MySQL and PostgreSQL, statement caching and batch rewriting are switched on in the driver.
+     * A parameter that is present in the JDBC URL takes precedence.
      *
      * @param database the JDBC connection identity (URL, driver, credentials)
      * @param pool     the pool tuning parameters
@@ -59,7 +80,21 @@ public final class HikariDataSourceFactory {
         // on real databases. Disabling it here is what makes the owned pool correct everywhere.
         hikari.setAutoCommit(false);
 
+        driverDefaults(database.type()).forEach((name, value) -> {
+            if (!database.url().contains(name + "=")) {
+                hikari.addDataSourceProperty(name, value);
+            }
+        });
+
         return new HikariDataSource(hikari);
+    }
+
+    private static Map<String, String> driverDefaults(DatabaseType type) {
+        return switch (type) {
+            case MYSQL -> MYSQL_DRIVER_DEFAULTS;
+            case POSTGRESQL -> POSTGRESQL_DRIVER_DEFAULTS;
+            default -> Map.of();
+        };
     }
 
     /**

@@ -16,6 +16,7 @@ dependency injection, and platform integration. For installation and a quick sta
   - [OR Conditions](#or-conditions)
   - [Sorting](#sorting)
   - [Pagination](#pagination)
+  - [Projections](#projections)
   - [Fetch Joins](#fetch-joins)
   - [Streaming](#streaming)
 - [Specifications](#specifications)
@@ -55,7 +56,7 @@ repo.update(player);
 repo.delete(uuid);
 repo.deleteEntity(player);
 
-// Refresh (discard in-memory changes, re-read from DB)
+// Read the current row again; returns a new instance, the argument is not changed
 repo.refresh(player);
 
 // Existence + Count
@@ -70,8 +71,12 @@ repo.createAll(List.of(player1, player2, player3));
 repo.saveAll(playerList);      // batch create + update in one call
 repo.updateAll(playerList);
 repo.deleteAll(List.of(uuid1, uuid2, uuid3));
-repo.findAllById(List.of(uuid1, uuid2));
+repo.findAllById(List.of(uuid1, uuid2));   // in the order of the IDs, missing ones skipped
 ```
+
+Each call is one transaction. ID lists of any length work; they are split to stay below the
+database's parameter limit. `deleteAll` deletes directly in SQL, without cascades or lifecycle
+callbacks.
 
 ### Async Operations
 
@@ -82,6 +87,9 @@ repo.createAsync(player).thenAccept(p -> log("Created: " + p.getId()));
 repo.findByIdAsync(uuid).thenAccept(opt -> opt.ifPresent(this::greet));
 repo.saveAllAsync(players).join();
 ```
+
+`jeHibernate.close()` waits up to 10 seconds for operations that are still running. This only applies to
+JEHibernate's own executor, not to one you passed in with `executor(...)`.
 
 ---
 
@@ -102,7 +110,7 @@ repo.withSession(session -> {
     return player;
 });
 
-// Read-only -- no transaction overhead
+// Read-only -- no transaction, changes to entities are not saved
 repo.withReadOnly(session -> {
     PlayerData player = session.find(PlayerData.class, uuid).orElseThrow();
     return new ArrayList<>(player.getFriends());
@@ -116,11 +124,14 @@ jeHibernate.withSession(session -> {
 });
 ```
 
+Queries created with `session.query(...)` return managed entities and leave the session open. Their
+`*Async` methods throw `IllegalStateException`, because a session belongs to one thread.
+
 ---
 
 ## Query Builder
 
-Type-safe, fluent queries. No SQL, no JPQL.
+Build queries from field names, without SQL or JPQL. Dotted paths such as `"guild.name"` work everywhere.
 
 ### Filtering
 
@@ -136,6 +147,8 @@ var results = repo.query()
     .notEqual("status", "BANNED")
     .list();
 ```
+
+`.and("guild", null)` finds rows where the column is `NULL`, `.notEqual("guild", null)` the others.
 
 ### OR Conditions
 
@@ -165,7 +178,7 @@ var results = repo.query()
 // Simple
 List<PlayerData> page1 = repo.findAll(0, 20);
 
-// Rich metadata (count + data in one session for consistency)
+// With total count
 PageResult<PlayerData> page = repo.query()
     .and("active", true)
     .orderByDesc("balance")
@@ -180,21 +193,61 @@ page.isFirst();
 page.isLast();
 ```
 
+`getPage` skips the count query when the page itself shows how many rows there are, for example on the
+last page. The ID is always added to the sort order; otherwise rows with equal sort values could show up
+on two pages or on none.
+
+For large tables, or to process every row, continue from the last row instead of using page numbers:
+
+```java
+Keyset position = null;
+do {
+    KeysetPage<PlayerData> page = repo.query()
+        .and("active", true)
+        .orderByDesc("balance")
+        .getPageAfter(position, 500);
+    page.content().forEach(this::process);
+    position = page.next();          // null after the last page
+} while (position != null);
+```
+
+With an index on the filter and sort columns, every page takes about the same time. Things to know:
+
+- There is no total count and no way to jump to page N.
+- The position only fits a query with the same `orderBy` calls.
+- Rows with `NULL` in a sort column are left out.
+- The entity needs a single-column ID.
+
+### Projections
+
+Read a few columns into a record or DTO. The fields are passed to the constructor in the given order.
+
+```java
+record Wealth(UUID id, String username, long balance) {}
+
+List<Wealth> top = repo.query()
+    .orderByDesc("balance").limit(10)
+    .listAs(Wealth.class, "id", "username", "balance");
+
+List<String> names = repo.query().listValues("username", String.class);
+```
+
 ### Fetch Joins
 
 Prevent N+1 queries by loading associations in the same SQL query:
 
 ```java
 var results = repo.query()
-    .fetch("inventory")       // INNER JOIN FETCH
-    .fetchLeft("guild")       // LEFT JOIN FETCH (nullable)
+    .fetch("inventory")             // INNER JOIN FETCH: only players that have one
+    .fetchLeft("guild")             // LEFT JOIN FETCH: guild may be missing
+    .fetchLeft("guild.members")     // nested
     .and("active", true)
     .list();
 ```
 
 ### Streaming
 
-Process large datasets without loading everything into memory:
+Read rows in chunks of 500 instead of all at once:
 
 ```java
 // MUST use try-with-resources
@@ -203,6 +256,10 @@ try (var stream = repo.query().and("active", true).stream()) {
           .forEach(this::processRichPlayer);
 }
 ```
+
+The stream holds a database connection until it is closed. Some drivers still buffer the whole result:
+MySQL unless the JDBC URL contains `useCursorFetch=true`, and PostgreSQL if you supplied a `DataSource`
+with autocommit on (Spring Boot's default). If processing a row is slow, use `getPageAfter`.
 
 ### Async Queries
 
@@ -236,16 +293,20 @@ Supports: `equalTo`, `notEqualTo`, `like`, `in`, `isNull`, `isNotNull`, `greater
 
 ## Caching
 
-Extend `AbstractCachedRepository` for dual-layer Caffeine caching (by ID and by custom key). The cache uses industry-standard patterns: cache-aside reads, write-through mutations, thundering herd protection, and optional stale-while-revalidate.
+Extend `AbstractCachedRepository` to keep entities in memory (Caffeine) and look them up by ID or by a
+second unique key, for example a player name.
 
 ### How It Works
 
-| Pattern | What Happens |
-|---|---|
-| **Cache-Aside** (reads) | Check cache first. On miss, load from DB and populate cache. Concurrent misses for the same key are coalesced into a single DB query (thundering herd protection). |
-| **Write-Through** (mutations) | Every create/update/save writes to DB first, then updates the cache. Deletes evict before the DB write. |
-| **TTL Jitter** | Expiration times include random jitter (default 10% of TTL) to prevent mass expiry stampedes after bulk preload. |
-| **Stale-While-Revalidate** (optional) | When `refreshAfterWrite` is set, expired entries serve stale data immediately while reloading in the background. Users never block on revalidation. |
+- **Reads** look in the cache first and load missing entities from the database. If several threads miss
+  the same entity at once, only one query runs.
+- **Writes** through the repository go to the database first, then update the cache. If a write fails, the
+  entity is removed from the cache, so the next read gets the current row.
+- **Key changes** take effect immediately: after a rename, the old name no longer finds the entity.
+- **Expiry** varies per entry (10% by default), so entries loaded together do not all expire together.
+- **Background refresh** is optional. With `refreshAfterWrite`, an entry older than that is still returned,
+  while a fresh copy is loaded in the background.
+- **Multi-tenancy:** each tenant has its own entries.
 
 ### Basic Setup
 
@@ -263,23 +324,23 @@ public class PlayerRepository extends AbstractCachedRepository<PlayerData, UUID,
 }
 ```
 
-### With Stale-While-Revalidate
+### With Background Refresh
 
 For high-traffic lookups where slight staleness is acceptable (player profiles, leaderboards):
 
 ```java
 CacheConfig.builder()
     .expiration(Duration.ofMinutes(30))
-    .refreshAfterWrite(Duration.ofMinutes(25))  // after 25min, serve stale + reload async
+    .refreshAfterWrite(Duration.ofMinutes(25))  // after 25 min, return the old copy and reload
     .maxSize(5000)
-    .jitterPercent(10)  // TTL varies by +/-10% to prevent mass expiry
+    .jitterPercent(10)  // expire after 27 to 33 minutes
     .build()
 ```
 
 ### Cache Operations
 
 ```java
-// Lookups (thundering herd safe)
+// Lookups
 repo.findByKey("alice");                                             // memory only
 repo.findByKey("username", "alice");                                 // DB fallback
 repo.getOrCreate("username", "alice", k -> new PlayerData(uuid, k)); // get or create
@@ -297,21 +358,16 @@ repo.preloadAsync(1000);   // load first 1000 (large tables)
 // Monitoring
 repo.logCacheStats();      // logs hit rate, misses, evictions, size
 CacheStats stats = repo.getKeyCacheStats();
-long size = repo.getCacheSize();
+long size = repo.getIdCacheSize();   // cached entities
 ```
 
-### Cache Contract
+### What the Cache Does Not See
 
-Before using caching, consider these questions for your use case:
+Changes made by another server, by plain SQL, or inside `withSession` do not reach the cache. They become
+visible when the entry expires (30 minutes by default) or when you evict it. For data that several servers
+write, such as balances, use a short expiry or no cache.
 
-| Question | Default Behavior |
-|---|---|
-| **Staleness window?** | Configurable TTL (default 30 min). Data may be stale up to this duration. |
-| **Who invalidates?** | Automatic on all mutation paths (create, update, save, delete, batch variants). |
-| **Cold start?** | Call `preload()` or `preload(limit)` in `onEnable()`. Cache populates on first access otherwise. |
-| **Wrong data consequence?** | For balances/permissions, use short TTL or skip cache. For display names/stats, longer TTL is fine. |
-
-All mutations (create, update, save, delete) automatically maintain cache consistency.
+Cached entities are shared between callers. If you change one, save it.
 
 ---
 
@@ -338,7 +394,7 @@ List<PlayerData> top = tx.executeReadOnly(em ->
 
 ### Optimistic Lock Retry
 
-Safely handle concurrent modifications with automatic retry and exponential backoff:
+Runs the operation again when another transaction changed the same row. The wait doubles with every retry and is slightly randomised:
 
 ```java
 // Default: 3 retries, 100ms backoff
@@ -362,7 +418,9 @@ OptimisticLockRetry.executeVoid(() -> {
 });
 ```
 
-Catches `OptimisticLockException`, `StaleObjectStateException`, `StaleStateException`, and optionally `LockAcquisitionException` (deadlocks) anywhere in the cause chain.
+"3 retries" means up to four attempts in total. Load the entity inside the operation, as shown, so that each attempt starts from the current row.
+
+Recognises `OptimisticLockException`, `StaleObjectStateException`, `StaleStateException`, and optionally `LockAcquisitionException` (deadlocks) anywhere in the cause chain.
 
 ---
 
@@ -481,13 +539,10 @@ public class JEHibernateConfig {
     public PlayerRepository playerRepository(JEHibernate jeh) {
         return jeh.repositories().get(PlayerRepository.class);
     }
-
-    @PreDestroy
-    public void shutdown(JEHibernate jeh) {
-        jeh.close();
-    }
 }
 ```
+
+Spring calls `close()` on the `JEHibernate` bean at shutdown.
 
 Or load from a properties file:
 
@@ -532,7 +587,7 @@ org.slf4j.simpleLogger.showShortLogName=true
 
 ### Slow Query Detection
 
-Queries exceeding 500ms are automatically logged at WARN level.
+Queries and repository transactions that take longer than 500 ms are logged at WARN level.
 
 ```java
 QueryLogger.setSlowQueryThreshold(1000); // customize to 1 second
@@ -575,12 +630,19 @@ OptimisticLockRetry.execute(() -> {
 
 ### Slow Queries
 
-JEHibernate logs queries over 500ms at WARN level. Enable Hibernate SQL logging to see the generated SQL:
+JEHibernate logs queries over 500 ms at WARN level (see [Slow Query Detection](#slow-query-detection)). Enable Hibernate SQL logging to see the generated SQL:
 
 ```properties
 hibernate.show_sql=true
 hibernate.format_sql=true
 ```
+
+Common causes and fixes:
+
+- Missing index on the filter or sort column.
+- A high page number with `getPage` or `offset`: use `getPageAfter`.
+- Loading whole entities to show two fields: use `listAs`.
+- One query per element when looping over a lazy association: use `fetchLeft`.
 
 ### Database Not Found / Connection Refused
 
@@ -603,7 +665,7 @@ QueryableRepository<T, ID>         query(), findOne/findAll/count with Spec
     |
 AbstractCrudRepository<T, ID>      Full implementation + session scoping
     |
-AbstractCachedRepository<T, ID, K> Dual-layer Caffeine caching
+AbstractCachedRepository<T, ID, K> Entity cache, lookup by ID or key
 ```
 
 ```
@@ -619,7 +681,7 @@ de.jexcellence.jehibernate
   naming/         SnakeCaseStrategy (camelCase -> snake_case)
   repository/
     base/         Repository hierarchy + AbstractCrudRepository + AbstractCachedRepository
-    query/        QueryBuilder, PageResult, Specification, Specifications
+    query/        QueryBuilder, PageResult, KeysetPage, Keyset, Specification, Specifications
     injection/    @Inject, InjectionProcessor
     manager/      RepositoryFactory, RepositoryRegistry
   scanner/        EntityScanner, RepositoryScanner

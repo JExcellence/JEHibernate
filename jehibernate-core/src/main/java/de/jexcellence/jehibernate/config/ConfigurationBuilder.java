@@ -30,8 +30,10 @@ import org.slf4j.LoggerFactory;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -86,6 +88,7 @@ import java.util.Set;
 public final class ConfigurationBuilder {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ConfigurationBuilder.class);
+    private static final int DEFAULT_BATCH_FETCH_SIZE = 32;
 
     private DatabaseConfig databaseConfig;
     private final Map<String, Object> properties = new HashMap<>();
@@ -112,14 +115,13 @@ public final class ConfigurationBuilder {
                 .type(type)
                 .url("jdbc:h2:mem:default")
                 .build();
-        } else {
+        } else if (type != databaseConfig.type()) {
+            // Driver and dialect belong to the previous type; fall back to the new type's defaults.
             databaseConfig = DatabaseConfig.builder()
                 .type(type)
                 .url(databaseConfig.url())
                 .username(databaseConfig.username())
                 .password(databaseConfig.password())
-                .driver(databaseConfig.driver())
-                .dialect(databaseConfig.dialect())
                 .build();
         }
         return this;
@@ -246,7 +248,8 @@ public final class ConfigurationBuilder {
      * Supplies an externally managed {@link DataSource} (e.g. a Spring Boot {@code DataSource}
      * bean). When set, JEHibernate does <b>not</b> create its own HikariCP pool and does
      * <b>not</b> close the supplied data source on shutdown — its lifecycle stays with the
-     * provider. {@link PoolConfig} is ignored in this case.
+     * provider. {@link PoolConfig} is ignored in this case, and {@link #database(DatabaseType)} and
+     * {@link #url(String)} are optional.
      *
      * @param dataSource the data source to use (must not be {@code null})
      * @return this builder for chaining
@@ -323,14 +326,19 @@ public final class ConfigurationBuilder {
      *
      * @param props the properties to load
      * @return this builder for chaining
+     * @throws ConfigurationException if {@code database.type} is unknown or its URL is missing
      */
     public ConfigurationBuilder fromProperties(Properties props) {
         String dbTypeStr = props.getProperty("database.type");
         if (dbTypeStr != null) {
-            DatabaseType type = DatabaseType.valueOf(dbTypeStr.toUpperCase());
+            DatabaseType type = parseDatabaseType(dbTypeStr);
             String prefix = type.getPrefix();
 
             String url = props.getProperty(prefix + ".url");
+            if (url == null || url.isBlank()) {
+                throw new ConfigurationException(
+                    "Missing property '" + prefix + ".url' (required because database.type=" + type + ")");
+            }
             String username = props.getProperty(prefix + ".username");
             String password = props.getProperty(prefix + ".password");
             String driver = props.getProperty(prefix + ".driver");
@@ -338,7 +346,7 @@ public final class ConfigurationBuilder {
 
             var builder = DatabaseConfig.builder()
                 .type(type)
-                .url(url != null ? url : "");
+                .url(url);
 
             if (username != null) builder.username(username);
             if (password != null) builder.password(password);
@@ -478,8 +486,19 @@ public final class ConfigurationBuilder {
     // -------------------------------------------------------------------------
 
     private void validate() {
-        if (databaseConfig == null) {
-            throw new ConfigurationException("Database configuration is required");
+        if (databaseConfig == null && externalDataSource == null) {
+            throw new ConfigurationException(
+                "Database configuration is required: set database(...) and url(...), or supply a dataSource(...)");
+        }
+    }
+
+    private static DatabaseType parseDatabaseType(String value) {
+        try {
+            // Locale.ROOT: a Turkish default locale would upper-case the "i" in "sqlite" to a dotted capital I.
+            return DatabaseType.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new ConfigurationException("Unknown database.type '" + value + "'. Supported: "
+                + Arrays.toString(DatabaseType.values()), e);
         }
     }
 
@@ -537,7 +556,7 @@ public final class ConfigurationBuilder {
         // Only pin the dialect when the caller forced one. Otherwise let Hibernate auto-detect it
         // from the connection — pinning the value Hibernate would choose anyway is deprecated and
         // logs HHH90000025 on every boot (see DatabaseConfig.Builder.build()).
-        String dialect = databaseConfig.dialect();
+        String dialect = databaseConfig == null ? null : databaseConfig.dialect();
         if (dialect != null && !dialect.isBlank()) {
             config.put(AvailableSettings.DIALECT, dialect);
         }
@@ -555,6 +574,10 @@ public final class ConfigurationBuilder {
         config.putIfAbsent(AvailableSettings.ORDER_UPDATES, true);
         config.putIfAbsent("hibernate.jdbc.batch_versioned_data", true);
         config.putIfAbsent(AvailableSettings.QUERY_PLAN_CACHE_MAX_SIZE, 2048);
+        // Load lazy associations for up to 32 owners per statement instead of one by one (N+1).
+        config.putIfAbsent(AvailableSettings.DEFAULT_BATCH_FETCH_SIZE, DEFAULT_BATCH_FETCH_SIZE);
+        // Round IN lists up to the next power of two so lists of varying length share query plans.
+        config.putIfAbsent(AvailableSettings.IN_CLAUSE_PARAMETER_PADDING, true);
         // Promise Hibernate that connections arrive with autocommit off only when that is true:
         // the owned pool disables it, an external DataSource may not (Spring Boot's HikariCP
         // defaults to autoCommit=true). A false promise makes PostgreSQL/MySQL reject the commit.

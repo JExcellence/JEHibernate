@@ -5,8 +5,9 @@ your changes.
 
 ## Prerequisites
 
-- A JDK to run Gradle (JDK 21 is used in CI). The build compiles with a **Java 24 toolchain**, which
-  Gradle auto-provisions via the foojay resolver — you do not need JDK 24 installed locally.
+- A JDK 17 or newer to run Gradle (JDK 25 is used in CI). The build compiles with a **Java 25
+  toolchain**, which Gradle auto-provisions via the foojay resolver — you do not need JDK 25
+  installed locally.
 - The library targets **Java 17 bytecode**, so it runs on Java 17+ (Spigot/Paper on 21, Spring Boot,
   standalone).
 - [Docker](https://www.docker.com/) is optional. Testcontainers-backed integration tests
@@ -25,6 +26,9 @@ Use the Gradle wrapper (`./gradlew`), not a local Gradle install.
 
 # A single module
 ./gradlew :jehibernate-core:test
+
+# On an older Java version (the library supports 17 and newer)
+./gradlew :jehibernate-core:test -PtestJava=17
 ```
 
 Please run `./gradlew build` and make sure it is green before opening a pull request.

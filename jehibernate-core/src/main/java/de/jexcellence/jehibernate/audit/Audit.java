@@ -2,10 +2,10 @@ package de.jexcellence.jehibernate.audit;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
-import org.hibernate.envers.AuditReader;
-import org.hibernate.envers.AuditReaderFactory;
 
-import java.util.ArrayList;
+import org.hibernate.envers.AuditReaderFactory;
+import org.hibernate.envers.query.AuditEntity;
+
 import java.util.List;
 
 /**
@@ -20,7 +20,8 @@ public final class Audit {
     }
 
     /**
-     * Returns each historical state of an entity, oldest revision first.
+     * Returns each historical state of an entity, oldest revision first, read with a single query.
+     * The revision that deleted the entity has no state and is not included.
      *
      * @param emf         the entity manager factory
      * @param entityClass the audited entity type
@@ -31,12 +32,12 @@ public final class Audit {
     public static <T> List<T> getRevisions(EntityManagerFactory emf, Class<T> entityClass, Object id) {
         EntityManager em = emf.createEntityManager();
         try (em) {
-            AuditReader reader = AuditReaderFactory.get(em);
-            List<Number> revisionNumbers = reader.getRevisions(entityClass, id);
-            List<T> states = new ArrayList<>(revisionNumbers.size());
-            for (Number revision : revisionNumbers) {
-                states.add(reader.find(entityClass, id, revision));
-            }
+            @SuppressWarnings("unchecked")
+            List<T> states = AuditReaderFactory.get(em).createQuery()
+                .forRevisionsOfEntity(entityClass, true, false)
+                .add(AuditEntity.id().eq(id))
+                .addOrder(AuditEntity.revisionNumber().asc())
+                .getResultList();
             return states;
         }
     }

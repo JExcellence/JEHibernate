@@ -4,6 +4,106 @@ All notable changes to JEHibernate are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.0] — 2026-12-27
+
+### Upgrade notes
+
+- The core jar no longer contains `hibernate.properties` and `log4j.properties`. Hibernate applies a
+  `hibernate.properties` in the classpath root to every session factory, so ours switched on
+  `hbm2ddl.auto=update` for unrelated persistence units in the same application. If you called
+  `fromProperties("hibernate.properties")` without a file of your own, you were using a temporary
+  in-memory H2 database; you now get an error.
+- `and(field, null)`, `or(field, null)` and `Specifications.equalTo(field, null)` match `NULL` columns, and
+  the `notEqual` variants match the rest. Before, they never matched anything.
+- `OptimisticLockRetry` makes `maxRetries` retries after the first attempt; it stopped one short. The wait
+  now doubles per retry and is randomised. It used to grow linearly.
+- JEHibernate exceptions thrown inside `withSession` or `TransactionTemplate`, such as
+  `EntityNotFoundException`, are no longer wrapped in a `TransactionException`.
+- Queries created with `session.query(...)` throw `IllegalStateException` from their `*Async` methods.
+- `findAllById` returns entities in the order of the given IDs.
+- `Audit.getRevisions` no longer contains a `null` for the revision that deleted the entity.
+- `close()` waits up to 10 seconds for running async operations.
+- `new SessionContext(em, executor)` is deprecated in favour of `new SessionContext(em)`.
+
+### Added
+
+- `QueryBuilder.getPageAfter(position, size)` for keyset pagination, plus `getPageAfterAsync`. The cost of a
+  page does not grow with its position.
+- `QueryBuilder.listAs(type, fields...)` and `listValues(field, type)` read selected columns without loading
+  entities.
+- `fetch` and `fetchLeft` accept nested paths such as `"orders.items"`.
+- `TenantContext.propagating(executor)` carries the current tenant over to an executor's threads.
+- `executeReadOnly` and `identifierOf` for use in repository subclasses.
+- `dataSource(...)` can be used without `database(...)` and `url(...)`.
+- `@JEHibernateTest` supports `@Nested` test classes.
+
+### Performance
+
+- `updateAll` and `saveAll` load the current rows in bulk instead of one `SELECT` per entity.
+- `createAll` flushes once instead of every 50 entities. Each of those flushes checked all entities so far.
+- The owned pool turns on `rewriteBatchedStatements` and statement caching for MySQL, and
+  `reWriteBatchedInserts` for PostgreSQL. A parameter in the JDBC URL takes precedence.
+- Lazy associations are loaded for up to 32 owners per query (`hibernate.default_batch_fetch_size`).
+- `exists()`, `existsBy` and `findOne` stop at the first row; `getPage` skips the count query when it can.
+- Repository and query reads load entities read-only, without the copies Hibernate keeps for change
+  detection. `withReadOnly` was meant to do this, but the setting had no effect.
+- `stream()` sets a fetch size, so with the owned pool PostgreSQL no longer loads the whole result first.
+  (An external pool needs autocommit off for that.)
+- `Audit.getRevisions` runs one query instead of one per revision.
+- Entities no longer generate a random UUID when they are instantiated.
+
+### Fixed
+
+Queries and sessions
+- `session.query(...).list()` and the other query methods closed the session they ran in.
+- `first()` left a limit of 1 behind on the builder.
+- With an inner `fetch`, `getPage` counted rows that the join leaves out, and pages could come up short.
+- Pages could repeat or skip rows with equal sort values. The ID is now part of the order.
+- Large page numbers overflowed. Lists of IDs could exceed the database's parameter limit.
+
+Repositories and cache
+- `refreshAfterWrite` threw an exception when the repository was created.
+- After a key change, the cache still returned the entity under its old key.
+- After a failed update the cache kept the unsaved values, so retries could never succeed.
+- A read running next to a delete could put the deleted entity back into the cache.
+- The random part of the expiry was chosen once per cache instead of per entry.
+- `save` and `saveAll` tried to insert existing entities that do not implement `Identifiable`.
+- `refresh` failed for stale entities, the very case it is for.
+- Repositories that extend another concrete repository were skipped by the scanner.
+
+Transactions, startup and shutdown
+- `*Async` calls and cached repositories now respect the caller's tenant.
+- `close()` shut the pool down under running async operations, which then failed.
+- An `Error` thrown in a transaction did not roll it back before the session was closed.
+- A schema-per-tenant connection was not returned to the pool if resetting its schema failed.
+- The threshold set with `QueryLogger.setSlowQueryThreshold` was ignored by repositories and queries.
+
+Configuration
+- `database.type=sqlite` and `jehibernate.migration.tool=liquibase` failed on systems with a Turkish locale.
+- Calling `database(...)` twice kept the driver of the first type.
+- A maximum pool size of 1 was rejected unless `minimumIdle` was lowered as well.
+- An unknown `database.type` or a missing URL is reported with the property name.
+
+Entities and testing
+- Entities of different types with the same ID were equal.
+- A deserialized entity without an ID threw a `NullPointerException` in `hashCode()`.
+- `createdAt` was overwritten on insert even if you had set it.
+- `Fixtures` rolled back after closing the EntityManager.
+
+### Build
+
+- Builds with JDK 25 and Gradle 9.9.4. The published bytecode is still Java 17.
+- `-PtestJava=17` runs the tests on another Java version.
+- New workflow that runs all tests on every pull request, and the core tests on Java 17 and 21.
+- Updated Hibernate to 7.4.18, HikariCP to 6.3.3, and the JDBC drivers and test libraries to their latest
+  compatible versions.
+
+### Documentation
+
+- Fixed examples that did not work: `session.find(...)` returns an `Optional`, the Spring example had an
+  invalid `@PreDestroy` method, and restoring an audited state caused a version conflict.
+- Removed performance figures from the Javadoc that nobody had measured.
+
 ## [4.2.1] — 2026-10-21
 
 ### Fixed — critical, affects external DataSources (Spring Boot) on PostgreSQL & MySQL/MariaDB

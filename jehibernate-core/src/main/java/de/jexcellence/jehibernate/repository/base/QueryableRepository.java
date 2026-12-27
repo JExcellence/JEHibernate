@@ -34,25 +34,17 @@ import java.util.Optional;
  * <p>
  * <b>Specification Pattern Example:</b>
  * <pre>{@code
- * var spec = Specifications.<User>equal("active", true)
+ * var spec = Specifications.<User>equalTo("active", true)
  *     .and(Specifications.like("email", "%@gmail.com"))
  *     .and(Specifications.greaterThan("age", 18));
  * 
  * List<User> users = userRepo.findAll(spec);
  * long count = userRepo.count(spec);
  * }</pre>
- * <p>
- * <b>Java 24 Features:</b>
- * <ul>
- *   <li>PageResult record for rich pagination metadata</li>
- *   <li>Async query execution with CompletableFuture</li>
- *   <li>Functional filtering with predicates</li>
- * </ul>
  *
  * @param <T> the entity type
  * @param <I> the ID type
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see QueryBuilder
  * @see Specification
@@ -107,7 +99,7 @@ public non-sealed interface QueryableRepository<T, I> extends AsyncRepository<T,
      * <p>
      * <b>Example:</b>
      * <pre>{@code
-     * var spec = Specifications.<User>equal("active", true)
+     * var spec = Specifications.<User>equalTo("active", true)
      *     .and(Specifications.like("email", "%@gmail.com"));
      * List<User> users = userRepo.findAll(spec);
      * }</pre>
@@ -123,7 +115,7 @@ public non-sealed interface QueryableRepository<T, I> extends AsyncRepository<T,
      * <p>
      * <b>Example:</b>
      * <pre>{@code
-     * var spec = Specifications.<User>equal("active", true);
+     * var spec = Specifications.<User>equalTo("active", true);
      * long activeUsers = userRepo.count(spec);
      * }</pre>
      *

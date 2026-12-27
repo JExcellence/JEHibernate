@@ -63,7 +63,6 @@ import java.util.concurrent.ExecutorService;
  * for repository caching. Multiple threads can safely access repositories.
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see Repository
  * @see RepositoryScanner

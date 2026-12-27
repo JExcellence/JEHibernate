@@ -37,10 +37,10 @@ new coordinate `de.jexcellence.hibernate:jehibernate-core`.
 
 ### Java version
 
-The toolchain compiles with JDK 24 but **emits Java 17 bytecode** (`options.release = 17`). This
+The toolchain compiles with JDK 25 but **emits Java 17 bytecode** (`options.release = 17`). This
 preserves the plugin runtime contract (Paper runs on Java 21) and keeps the library consumable by
 any Java 17+ backend. The "Java 24" framing in earlier docs referred to the build JDK, not the
-target — clarified here to avoid using Java 24-only APIs in source.
+target — clarified here to avoid using APIs newer than Java 17 in source.
 
 ## Consequences
 

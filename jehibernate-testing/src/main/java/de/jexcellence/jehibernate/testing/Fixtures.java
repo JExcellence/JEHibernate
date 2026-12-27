@@ -41,19 +41,8 @@ public final class Fixtures {
      * @return the persisted entity
      */
     public static <E> E persist(EntityManagerFactory emf, E entity) {
-        EntityManager em = emf.createEntityManager();
-        EntityTransaction tx = em.getTransaction();
-        try (em) {
-            tx.begin();
-            em.persist(entity);
-            tx.commit();
-            return entity;
-        } catch (RuntimeException e) {
-            if (tx.isActive()) {
-                tx.rollback();
-            }
-            throw e;
-        }
+        persistInTransaction(emf, List.of(entity));
+        return entity;
     }
 
     /**
@@ -61,23 +50,30 @@ public final class Fixtures {
      *
      * @param emf      the entity manager factory
      * @param entities the entities to persist
+     * @param <E>      the entity type
+     * @return the persisted entities
      */
     @SafeVarargs
     public static <E> List<E> persistAll(EntityManagerFactory emf, E... entities) {
-        EntityManager em = emf.createEntityManager();
-        EntityTransaction tx = em.getTransaction();
-        try (em) {
-            tx.begin();
-            for (E entity : entities) {
-                em.persist(entity);
+        List<E> persisted = Arrays.asList(entities);
+        persistInTransaction(emf, persisted);
+        return persisted;
+    }
+
+    private static void persistInTransaction(EntityManagerFactory emf, List<?> entities) {
+        try (EntityManager em = emf.createEntityManager()) {
+            EntityTransaction tx = em.getTransaction();
+            try {
+                tx.begin();
+                entities.forEach(em::persist);
+                tx.commit();
+            } catch (RuntimeException e) {
+                // Inside the try-with-resources: a closed EntityManager can no longer roll back.
+                if (tx.isActive()) {
+                    tx.rollback();
+                }
+                throw e;
             }
-            tx.commit();
-            return Arrays.asList(entities);
-        } catch (RuntimeException e) {
-            if (tx.isActive()) {
-                tx.rollback();
-            }
-            throw e;
         }
     }
 

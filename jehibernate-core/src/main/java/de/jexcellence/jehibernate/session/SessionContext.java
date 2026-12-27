@@ -26,7 +26,7 @@ import java.util.concurrent.ExecutorService;
  * <pre>{@code
  * // Lazy loading works within the session
  * userRepo.withSession(session -> {
- *     User user = session.find(User.class, 1L);
+ *     User user = session.find(User.class, 1L).orElseThrow();
  *     List<Order> orders = user.getOrders(); // lazy-loaded, works!
  *     orders.forEach(order -> System.out.println(order.getTotal()));
  *     return user;
@@ -34,7 +34,7 @@ import java.util.concurrent.ExecutorService;
  *
  * // Multiple operations in one transaction
  * userRepo.withSession(session -> {
- *     User user = session.find(User.class, 1L);
+ *     User user = session.find(User.class, 1L).orElseThrow();
  *     user.setEmail("new@example.com");
  *     session.merge(user);
  *     session.flush();
@@ -47,11 +47,21 @@ import java.util.concurrent.ExecutorService;
 public final class SessionContext {
 
     private final EntityManager entityManager;
-    private final ExecutorService executorService;
 
-    public SessionContext(EntityManager entityManager, ExecutorService executorService) {
+    public SessionContext(EntityManager entityManager) {
         this.entityManager = entityManager;
-        this.executorService = executorService;
+    }
+
+    /**
+     * @param entityManager   the open EntityManager
+     * @param executorService unused
+     * @deprecated a session is confined to one thread, so there is nothing to run on an executor; use
+     *             {@link #SessionContext(EntityManager)}
+     */
+    @Deprecated(since = "4.3")
+    @SuppressWarnings("unused")
+    public SessionContext(EntityManager entityManager, ExecutorService executorService) {
+        this(entityManager);
     }
 
     /**
@@ -135,14 +145,15 @@ public final class SessionContext {
 
     /**
      * Create a fluent query builder bound to this session's EntityManager.
-     * The query executes within the current session — no separate EM is created.
+     * The query executes within the current session — no separate EM is created, and the results are
+     * managed by this session. Asynchronous execution is therefore not available.
      *
      * @param entityClass the entity class to query
      * @param <T>         the entity type
      * @return a new QueryBuilder
      */
     public <T> QueryBuilder<T> query(Class<T> entityClass) {
-        return new QueryBuilder<>(entityClass, () -> entityManager, executorService);
+        return QueryBuilder.within(entityClass, entityManager);
     }
 
     /**

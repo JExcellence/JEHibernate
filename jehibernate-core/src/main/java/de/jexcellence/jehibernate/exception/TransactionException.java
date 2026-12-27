@@ -13,8 +13,7 @@ import java.io.Serial;
  *   <li>Connection errors during transactions</li>
  * </ul>
  * <p>
- * The exception uses Java 24 pattern matching for automatic classification
- * of underlying JPA/Hibernate exceptions.
+ * The cause is the original JPA or Hibernate exception.
  * <p>
  * <b>Example:</b>
  * <pre>{@code
@@ -27,7 +26,6 @@ import java.io.Serial;
  * }</pre>
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see JEHibernateException
  */

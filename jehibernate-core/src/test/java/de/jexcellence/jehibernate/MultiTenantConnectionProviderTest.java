@@ -11,6 +11,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -84,5 +85,17 @@ class MultiTenantConnectionProviderTest {
         assertThatThrownBy(() -> provider.getConnection("unknown"))
             .isInstanceOf(SQLException.class)
             .hasMessageContaining("unknown");
+    }
+
+    @Test
+    void connectionIsReturnedToThePoolEvenIfTheSchemaResetFails() throws SQLException {
+        DataSource dataSource = mock(DataSource.class);
+        Connection connection = mock(Connection.class);
+        doThrow(new SQLException("connection lost")).when(connection).setSchema("PUBLIC");
+        var provider = new SchemaMultiTenantConnectionProvider(dataSource, "PUBLIC");
+
+        assertThatThrownBy(() -> provider.releaseConnection("acme", connection)).isInstanceOf(SQLException.class);
+
+        verify(connection).close();
     }
 }

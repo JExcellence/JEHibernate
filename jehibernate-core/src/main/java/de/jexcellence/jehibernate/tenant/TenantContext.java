@@ -1,6 +1,7 @@
 package de.jexcellence.jehibernate.tenant;
 
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
 
 /**
  * Thread-bound holder for the current tenant identifier.
@@ -74,6 +75,21 @@ public final class TenantContext {
      */
     public static void clear() {
         CURRENT.remove();
+    }
+
+    /**
+     * Wraps an executor so that every task runs with the tenant that was bound when the task was
+     * submitted. {@code JEHibernate} applies this to its executor, which is what makes the
+     * {@code *Async} repository methods see the caller's tenant.
+     * <p>
+     * Only the tenant held by this class is carried over. A custom {@link TenantResolver} that reads
+     * another thread-local (e.g. a security context) needs an executor that propagates that context.
+     *
+     * @param executor the executor to wrap
+     * @return an executor that propagates the tenant and otherwise delegates to {@code executor}
+     */
+    public static ExecutorService propagating(ExecutorService executor) {
+        return executor instanceof TenantPropagatingExecutor ? executor : new TenantPropagatingExecutor(executor);
     }
 
     /**
