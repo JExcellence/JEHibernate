@@ -27,13 +27,13 @@ Built with JDK 25, published as Java 17 bytecode; the core test suite passes on 
 
 ## Install
 
-Replace `4.2.0` with the current version shown on the Maven Central badge above.
+Replace `4.3.0` with the current version shown on the Maven Central badge above.
 
 ### Gradle (Kotlin DSL)
 
 ```kotlin
 dependencies {
-    implementation("de.jexcellence.hibernate:jehibernate-core:4.2.0")
+    implementation("de.jexcellence.hibernate:jehibernate-core:4.3.0")
 
     // Pick your database driver
     runtimeOnly("com.h2database:h2:2.6.260")           // H2 (embedded, dev/testing)
@@ -48,7 +48,7 @@ dependencies {
 <dependency>
     <groupId>de.jexcellence.hibernate</groupId>
     <artifactId>jehibernate-core</artifactId>
-    <version>4.2.0</version>
+    <version>4.3.0</version>
 </dependency>
 ```
 
@@ -135,8 +135,6 @@ var topPlayers = players.query()
     .list();
 ```
 
-> `listAs`, `listValues` and `getPageAfter` below are on `master` and not part of 4.2.0.
-
 **Read only the columns you need.** Projections fill a record or DTO without loading entities:
 
 ```java
@@ -169,7 +167,7 @@ associations touched inside `withSession` or `withReadOnly` are loaded for up to
 
 ### Performance
 
-Median times before and after the current changes on `master`, on a local 4-core machine with the
+Median times before and after the changes in 4.3.0, on a local 4-core machine with the
 databases in Docker. Expect the same direction, not the same numbers, on yours.
 
 | Operation | PostgreSQL 16 | MySQL 8.4 |
@@ -337,7 +335,7 @@ Add the starter — auto-configuration reuses your Spring `DataSource` and regis
 bean. No `@Bean` boilerplate needed:
 
 ```kotlin
-implementation("de.jexcellence.hibernate:jehibernate-spring-boot:4.2.0")
+implementation("de.jexcellence.hibernate:jehibernate-spring-boot:4.3.0")
 ```
 
 ```yaml
@@ -347,11 +345,13 @@ spring:
     url: jdbc:postgresql://localhost:5432/app
     username: app
     password: secret
+  flyway:
+    enabled: false           # JEHibernate runs the migrations
 jehibernate:
   database: POSTGRESQL
   ddl-auto: validate
   scan-packages: [com.example.domain]
-  migration-enabled: false   # let Spring Boot's own Flyway run migrations
+  migration-enabled: true    # runs db/migration before Hibernate checks the schema
 ```
 
 ```java
@@ -415,6 +415,7 @@ repositories keep each tenant's entities apart. Full details in [docs/multi-tena
 
 ## Documentation
 
+- [Examples](examples/README.md): runnable programs, a Paper plugin and a Spring Boot application.
 - [API reference](docs/reference.md) — repository operations, query builder, specifications,
   caching, transactions, dependency injection, Bukkit/Paper and Spring Boot integration,
   logging, troubleshooting, and architecture.
@@ -461,7 +462,7 @@ The [CHANGELOG](CHANGELOG.md) lists all changes.
 // before
 implementation("de.jexcellence.hibernate:JEHibernate:3.0.4")
 // after
-implementation("de.jexcellence.hibernate:jehibernate-core:4.2.0")
+implementation("de.jexcellence.hibernate:jehibernate-core:4.3.0")
 implementation("org.flywaydb:flyway-core:11.20.3") // optional: enables migrations
 ```
 

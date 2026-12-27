@@ -57,7 +57,7 @@ class Note extends LongIdEntity {
 config.multiTenancy(MultiTenancyConfig.discriminator());   // strict leak guard ON by default
 ```
 
-A query run with **no tenant bound** throws (`IllegalStateException` → wrapped) instead of leaking
+A query run with **no tenant bound** throws an `IllegalStateException` instead of leaking
 across tenants. To allow a default tenant instead of throwing:
 
 ```java

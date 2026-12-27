@@ -4,7 +4,7 @@ The `jehibernate-testing` module provides JUnit 5 support for testing repositori
 (fast, no Docker) or a real database via Testcontainers.
 
 ```kotlin
-testImplementation("de.jexcellence.hibernate:jehibernate-testing:4.2.0")
+testImplementation("de.jexcellence.hibernate:jehibernate-testing:4.3.0")
 testRuntimeOnly("org.postgresql:postgresql:42.7.15")   // the driver for your chosen container
 ```
 
