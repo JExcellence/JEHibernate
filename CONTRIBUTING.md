@@ -42,6 +42,7 @@ Please run `./gradlew build` and make sure it is green before opening a pull req
 | `jehibernate-plugin` | Spigot/Paper data-folder convenience (targets Java 21). |
 | `jehibernate-testing` | Testcontainers + fixtures (test scope). |
 | `jehibernate-bom` | Maven BOM aligning module versions. |
+| `examples/` | Runnable examples, built and tested but not published. |
 
 Architecture decisions live in [`docs/adr/`](docs/adr/); the public API is documented in
 [`docs/reference.md`](docs/reference.md).

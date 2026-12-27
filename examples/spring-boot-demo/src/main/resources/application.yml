@@ -1,0 +1,13 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:demo
+    username: sa
+    password: ""
+  flyway:
+    enabled: false          # JEHibernate runs the migrations, see below
+
+jehibernate:
+  database: H2
+  scan-packages: [com.example.demo]
+  ddl-auto: validate        # the migrations own the schema, Hibernate only checks it
+  migration-enabled: true   # runs db/migration before Hibernate starts

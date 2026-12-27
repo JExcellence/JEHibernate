@@ -4,6 +4,16 @@ All notable changes to JEHibernate are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- The [examples](examples/README.md) are now part of the build and run as tests. New ones cover keyset
+  pagination, projections, transactions, caching, multi-tenancy and auditing. The old samples in
+  `jehibernate-plugin/examples` did not compile and are gone.
+- The Spring Boot quickstart lets JEHibernate run the migrations. With Spring's own Flyway, the schema is
+  checked before the migrations have run.
+
 ## [4.3.0] — 2026-12-27
 
 ### Upgrade notes

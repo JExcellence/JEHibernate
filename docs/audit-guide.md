@@ -8,7 +8,7 @@ insert/update/delete writes a row into a companion `*_AUD` table plus a revision
 
 1. Add Envers to the runtime classpath:
    ```kotlin
-   implementation("org.hibernate.orm:hibernate-envers:7.1.4.Final")
+   implementation("org.hibernate.orm:hibernate-envers:7.4.18.Final")
    ```
 2. Register the revision entity and supply who is acting:
    ```java

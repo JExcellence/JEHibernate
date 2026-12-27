@@ -30,3 +30,9 @@ include("jehibernate-core")
 include("jehibernate-spring-boot")
 include("jehibernate-plugin")
 include("jehibernate-testing")
+
+// Runnable examples: built and tested with the library, never published.
+for (example in listOf("standalone-demo", "spigot-plugin-demo", "spring-boot-demo")) {
+    include(example)
+    project(":$example").projectDir = file("examples/$example")
+}
