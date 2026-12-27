@@ -1,5 +1,6 @@
 package de.jexcellence.jehibernate.migration;
 
+import java.util.Locale;
 import java.util.Properties;
 
 /**
@@ -78,6 +79,6 @@ public record MigrationConfig(
         if (value == null || value.isBlank()) {
             return fallback;
         }
-        return MigrationTool.valueOf(value.trim().toUpperCase());
+        return MigrationTool.valueOf(value.trim().toUpperCase(Locale.ROOT));
     }
 }

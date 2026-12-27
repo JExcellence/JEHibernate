@@ -5,15 +5,13 @@ import jakarta.persistence.MappedSuperclass;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Version;
+import org.hibernate.Hibernate;
 import org.hibernate.annotations.ColumnDefault;
-import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.UpdateTimestamp;
 
 import java.io.Serial;
 import java.io.Serializable;
 import java.time.Instant;
-import java.util.Objects;
-import java.util.UUID;
 
 /**
  * Abstract base entity providing common fields and functionality for all entities.
@@ -68,7 +66,6 @@ import java.util.UUID;
  *
  * @param <I> the ID type (Long, UUID, or String)
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see LongIdEntity
  * @see UuidEntity
@@ -80,13 +77,6 @@ public abstract class BaseEntity<I> implements Identifiable<I>, Serializable {
     
     @Serial
     private static final long serialVersionUID = 1L;
-
-    /**
-     * Transient identity token for correct equals/hashCode behavior before persistence.
-     * Without this, all new entities (getId() == null) would be considered equal,
-     * breaking HashSet/HashMap usage. Not serialized — only used for in-memory identity.
-     */
-    private final transient UUID identityToken = UUID.randomUUID();
 
     /**
      * Optimistic-locking version. The column is {@code NOT NULL DEFAULT 0}: Hibernate 7.2+ maps
@@ -112,7 +102,7 @@ public abstract class BaseEntity<I> implements Identifiable<I>, Serializable {
     @ColumnDefault("0")
     private Integer version = 0;
 
-    @CreationTimestamp
+    /** Set in {@link #onPrePersist()} unless the caller supplied a value, e.g. when importing data. */
     @Column(updatable = false)
     private Instant createdAt;
     
@@ -171,19 +161,28 @@ public abstract class BaseEntity<I> implements Identifiable<I>, Serializable {
         this.updatedAt = updatedAt;
     }
     
+    /**
+     * Persistent entities are equal if they have the same entity type (ignoring Hibernate proxies)
+     * and the same ID. An entity without an ID is only equal to itself.
+     */
     @Override
     public boolean equals(Object other) {
         if (this == other) return true;
         if (!(other instanceof BaseEntity<?> that)) return false;
-        if (getId() != null && that.getId() != null) {
-            return Objects.equals(getId(), that.getId());
-        }
-        return Objects.equals(identityToken, that.identityToken);
+        return getId() != null
+            && getId().equals(that.getId())
+            && Hibernate.getClassLazy(this) == Hibernate.getClassLazy(that);
     }
 
+    /**
+     * Based on the ID, or on object identity while there is none. The hash code therefore changes
+     * when an ID is assigned: do not persist an entity while it is an element of a hash-based
+     * collection.
+     */
     @Override
     public int hashCode() {
-        return getId() != null ? Objects.hash(getId()) : identityToken.hashCode();
+        I id = getId();
+        return id != null ? id.hashCode() : System.identityHashCode(this);
     }
     
     @Override

@@ -5,10 +5,12 @@ import de.jexcellence.jehibernate.exception.EntityNotFoundException;
 import de.jexcellence.jehibernate.exception.RepositoryException;
 import de.jexcellence.jehibernate.exception.TransactionException;
 import de.jexcellence.jehibernate.exception.ValidationException;
+import de.jexcellence.jehibernate.logging.QueryLogger;
 import de.jexcellence.jehibernate.repository.query.QueryBuilder;
 import de.jexcellence.jehibernate.repository.query.Specification;
 import de.jexcellence.jehibernate.session.SessionContext;
 import de.jexcellence.jehibernate.transaction.TransactionTemplate;
+import jakarta.persistence.CacheRetrieveMode;
 import jakarta.persistence.EntityGraph;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
@@ -17,18 +19,14 @@ import jakarta.persistence.Subgraph;
 import jakarta.persistence.criteria.CriteriaBuilder;
 import jakarta.persistence.criteria.CriteriaQuery;
 import jakarta.persistence.criteria.Root;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.hibernate.BatchSize;
+import org.hibernate.Session;
 
-import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.Type;
-import java.lang.reflect.TypeVariable;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -43,20 +41,12 @@ import java.util.function.Supplier;
  * This class provides a complete implementation of CRUD operations with:
  * <ul>
  *   <li>Synchronous and asynchronous operations</li>
- *   <li>Batch processing with automatic flushing</li>
+ *   <li>Batch processing</li>
  *   <li>Type-safe query building</li>
  *   <li>Specification pattern support</li>
- *   <li>Transaction management with pattern matching exception handling</li>
- *   <li>Java 24 convenience methods for reduced boilerplate</li>
- * </ul>
- * <p>
- * <b>Java 24 Features:</b>
- * <ul>
- *   <li>{@link #findByIdOrThrow(Object)} - Find or throw exception (80% less code)</li>
- *   <li>{@link #findByIdOrCreate(Object, Supplier)} - Find or create lazily (71% less code)</li>
- *   <li>{@link #createOrUpdate(Object, Function)} - Smart save based on ID (75% less code)</li>
- *   <li>{@link #findAllMatching(java.util.function.Predicate)} - Functional filtering (50% less code)</li>
- *   <li>Pattern matching exception handling for cleaner error management</li>
+ *   <li>Transaction management and exception classification</li>
+ *   <li>Shortcuts such as {@link #findByIdOrThrow(Object)}, {@link #findByIdOrCreate(Object, Supplier)}
+ *       and {@link #createOrUpdate(Object, Function)}</li>
  * </ul>
  * <p>
  * <b>Example Usage:</b>
@@ -76,15 +66,16 @@ import java.util.function.Supplier;
  * @param <T> the entity type
  * @param <I> the ID type
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  */
 
 public abstract class AbstractCrudRepository<T, I> implements QueryableRepository<T, I> {
     
-    private static final Logger LOGGER = LoggerFactory.getLogger(AbstractCrudRepository.class);
-    private static final int BATCH_SIZE = 50;
-    
+    private static final String LOAD_GRAPH_HINT = "jakarta.persistence.loadgraph";
+
+    /** IDs per statement; stays below the bind-parameter limit of every database (SQL Server: 2100). */
+    private static final int ID_CHUNK_SIZE = 1000;
+
     protected final Class<T> entityClass;
     protected final EntityManagerFactory entityManagerFactory;
     protected final ExecutorService executorService;
@@ -133,57 +124,10 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     ) {
         this.executorService = executorService;
         this.entityManagerFactory = entityManagerFactory;
-        this.entityClass = (Class<T>) resolveEntityClass(getClass());
-    }
-
-    /**
-     * Resolves the first type argument bound to {@link AbstractCrudRepository} by walking the generic
-     * superclass chain of {@code concreteClass}, substituting type variables level by level so an
-     * intermediate base class (such as {@link AbstractCachedRepository}) is handled correctly.
-     *
-     * @param concreteClass the concrete repository class
-     * @return the resolved entity class
-     * @throws RepositoryException if it cannot be resolved to a class
-     */
-    private static Class<?> resolveEntityClass(Class<?> concreteClass) {
-        Map<TypeVariable<?>, Type> bindings = new HashMap<>();
-        Class<?> current = concreteClass;
-        while (current != null && current != Object.class) {
-            Type superType = current.getGenericSuperclass();
-            if (!(superType instanceof ParameterizedType parameterized)) {
-                current = current.getSuperclass();
-                continue;
-            }
-            Class<?> rawSuper = (Class<?>) parameterized.getRawType();
-            TypeVariable<?>[] params = rawSuper.getTypeParameters();
-            Type[] actuals = parameterized.getActualTypeArguments();
-            Map<TypeVariable<?>, Type> resolved = new HashMap<>();
-            for (int i = 0; i < params.length; i++) {
-                Type actual = actuals[i];
-                while (actual instanceof TypeVariable<?> variable && bindings.containsKey(variable)) {
-                    actual = bindings.get(variable);
-                }
-                resolved.put(params[i], actual);
-            }
-            if (rawSuper == AbstractCrudRepository.class) {
-                Type entityType = resolved.get(params[0]);
-                if (entityType instanceof Class<?> entityClass) {
-                    return entityClass;
-                }
-                if (entityType instanceof ParameterizedType parameterizedEntity
-                    && parameterizedEntity.getRawType() instanceof Class<?> rawEntity) {
-                    return rawEntity;
-                }
-                throw new RepositoryException(
-                    "Could not resolve the entity class for " + concreteClass.getName()
-                        + "; pass it explicitly via super(executor, emf, EntityType.class).");
-            }
-            bindings = resolved;
-            current = rawSuper;
-        }
-        throw new RepositoryException(
-            concreteClass.getName() + " does not extend AbstractCrudRepository with a concrete entity type;"
-                + " pass the entity class explicitly via super(executor, emf, EntityType.class).");
+        this.entityClass = (Class<T>) EntityTypeResolver.resolve(getClass())
+            .orElseThrow(() -> new RepositoryException(
+                "Could not resolve the entity class for " + getClass().getName()
+                    + "; pass it explicitly via super(executor, emf, EntityType.class)."));
     }
 
     @Override
@@ -197,19 +141,11 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     @Override
     public List<T> createAll(Collection<T> entities) {
         if (entities.isEmpty()) {
-            return Collections.emptyList();
+            return List.of();
         }
         return executeInTransaction(em -> {
-            List<T> result = new ArrayList<>(entities.size());
-            int count = 0;
-            for (T entity : entities) {
-                em.persist(entity);
-                result.add(entity);
-                if (++count % BATCH_SIZE == 0) {
-                    em.flush();
-                }
-            }
-            return result;
+            entities.forEach(em::persist);
+            return new ArrayList<>(entities);
         });
     }
     
@@ -225,24 +161,12 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public Optional<T> findById(I id) {
-        return executeInTransaction(em -> Optional.ofNullable(em.find(entityClass, id)));
+        return executeReadOnly(em -> Optional.ofNullable(em.find(entityClass, id)));
     }
 
     /**
      * Finds an entity by ID or throws an exception if not found.
      * <p>
-     * This is a Java 24 convenience method that reduces boilerplate by 80%.
-     * <p>
-     * <b>Before:</b>
-     * <pre>{@code
-     * Optional<User> opt = repo.findById(1L);
-     * if (opt.isEmpty()) {
-     *     throw new EntityNotFoundException("User not found");
-     * }
-     * User user = opt.get();
-     * }</pre>
-     * <p>
-     * <b>After:</b>
      * <pre>{@code
      * User user = repo.findByIdOrThrow(1L);
      * }</pre>
@@ -259,7 +183,6 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     /**
      * Finds an entity by ID or creates a new one if not found.
      * <p>
-     * This is a Java 24 convenience method that reduces boilerplate by 71%.
      * The supplier is only called if the entity is not found (lazy evaluation).
      * <p>
      * <b>Example:</b>
@@ -281,8 +204,6 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
         return CompletableFuture.supplyAsync(() -> findById(id), executorService);
     }
 
-    private static final String LOAD_GRAPH_HINT = "jakarta.persistence.loadgraph";
-
     /**
      * Finds an entity by ID and eagerly fetches the given association paths in a single query,
      * avoiding the N+1 problem without needing a session scope.
@@ -302,7 +223,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
      * @return the entity with the requested associations loaded, or empty if not found
      */
     public Optional<T> findByIdWithGraph(I id, String... attributePaths) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             EntityGraph<T> graph = buildEntityGraph(em, attributePaths);
             return Optional.ofNullable(em.find(entityClass, id, Map.of(LOAD_GRAPH_HINT, graph)));
         });
@@ -317,7 +238,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
      * @return the entity with the named graph loaded, or empty if not found
      */
     public Optional<T> findByIdWithNamedGraph(I id, String entityGraphName) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             EntityGraph<?> graph = em.getEntityGraph(entityGraphName);
             return Optional.ofNullable(em.find(entityClass, id, Map.of(LOAD_GRAPH_HINT, graph)));
         });
@@ -331,7 +252,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
      * @return all entities with the requested associations loaded
      */
     public List<T> findAllWithGraph(String... attributePaths) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             EntityGraph<T> graph = buildEntityGraph(em, attributePaths);
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<T> cq = cb.createQuery(entityClass);
@@ -365,7 +286,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public List<T> findAll() {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<T> cq = cb.createQuery(entityClass);
             cq.select(cq.from(entityClass));
@@ -375,17 +296,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public List<T> findAll(int pageNumber, int pageSize) {
-        return executeInTransaction(em -> {
-            CriteriaBuilder cb = em.getCriteriaBuilder();
-            CriteriaQuery<T> cq = cb.createQuery(entityClass);
-            Root<T> root = cq.from(entityClass);
-            cq.select(root);
-            
-            return em.createQuery(cq)
-                .setFirstResult(Math.max(0, pageNumber) * Math.max(1, pageSize))
-                .setMaxResults(Math.max(1, pageSize))
-                .getResultList();
-        });
+        return executeReadOnly(em -> QueryBuilder.within(entityClass, em).page(pageNumber, pageSize).list());
     }
     
     @Override
@@ -401,15 +312,10 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     @Override
     public List<T> findAllById(Collection<I> ids) {
         if (ids.isEmpty()) {
-            return Collections.emptyList();
+            return List.of();
         }
-        return executeInTransaction(em -> {
-            CriteriaBuilder cb = em.getCriteriaBuilder();
-            CriteriaQuery<T> cq = cb.createQuery(entityClass);
-            Root<T> root = cq.from(entityClass);
-            cq.select(root).where(root.get("id").in(ids));
-            return em.createQuery(cq).getResultList();
-        });
+        List<I> distinctIds = ids.stream().distinct().toList();
+        return executeReadOnly(em -> loadAll(em, distinctIds).stream().filter(Objects::nonNull).toList());
     }
     
     @Override
@@ -420,16 +326,13 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     @Override
     public List<T> updateAll(Collection<T> entities) {
         if (entities.isEmpty()) {
-            return Collections.emptyList();
+            return List.of();
         }
         return executeInTransaction(em -> {
+            preloadForMerge(em, entities);
             List<T> result = new ArrayList<>(entities.size());
-            int count = 0;
             for (T entity : entities) {
                 result.add(em.merge(entity));
-                if (++count % BATCH_SIZE == 0) {
-                    em.flush();
-                }
             }
             return result;
         });
@@ -442,20 +345,61 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public T save(T entity) {
-        return executeInTransaction(em -> {
-            if (entity instanceof Identifiable<?> identifiable && !identifiable.isNew()) {
-                return em.merge(entity);
-            }
+        return executeInTransaction(em -> persistOrMerge(em, entity));
+    }
+
+    private T persistOrMerge(EntityManager em, T entity) {
+        if (isNew(entity)) {
             em.persist(entity);
             return entity;
-        });
+        }
+        return em.merge(entity);
+    }
+
+    private boolean isNew(T entity) {
+        if (entity instanceof Identifiable<?> identifiable) {
+            return identifiable.isNew();
+        }
+        Object id = identifierOf(entity);
+        // A primitive ID that was never assigned reads as 0.
+        return id == null || (id instanceof Number number && number.longValue() == 0);
+    }
+
+    /**
+     * Returns the entity's ID, whatever its {@code @Id} attribute is called.
+     *
+     * @param entity the entity
+     * @return the ID, or {@code null} if none is assigned
+     */
+    protected Object identifierOf(T entity) {
+        return entity instanceof Identifiable<?> identifiable
+            ? identifiable.getId()
+            : entityManagerFactory.getPersistenceUnitUtil().getIdentifier(entity);
+    }
+
+    /**
+     * Loads the current state of all given entities with a few {@code IN} queries. {@code merge} then
+     * finds each one in the persistence context instead of selecting them one at a time.
+     */
+    private void preloadForMerge(EntityManager em, Collection<T> entities) {
+        List<Object> ids = entities.stream()
+            .filter(entity -> !isNew(entity))
+            .map(this::identifierOf)
+            .filter(Objects::nonNull)
+            .distinct()
+            .toList();
+        if (ids.size() > 1) {
+            loadAll(em, ids);
+        }
+    }
+
+    /** Loads entities in the order of their IDs, with {@code null} for IDs that do not exist. */
+    private List<T> loadAll(EntityManager em, List<?> ids) {
+        return em.unwrap(Session.class).findMultiple(entityClass, ids, new BatchSize(ID_CHUNK_SIZE));
     }
     
     /**
      * Creates or updates an entity based on whether it has an ID.
-     * <p>
-     * This is a Java 24 convenience method that reduces boilerplate by 75%.
-     * It intelligently decides whether to create or update based on ID presence.
      * <p>
      * <b>Example:</b>
      * <pre>{@code
@@ -515,12 +459,15 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
         if (ids.isEmpty()) {
             return;
         }
+        List<I> allIds = List.copyOf(ids);
         executeInTransaction(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
-            var delete = cb.createCriteriaDelete(entityClass);
-            var root = delete.from(entityClass);
-            delete.where(root.get("id").in(ids));
-            em.createQuery(delete).executeUpdate();
+            for (int from = 0; from < allIds.size(); from += ID_CHUNK_SIZE) {
+                var chunk = allIds.subList(from, Math.min(from + ID_CHUNK_SIZE, allIds.size()));
+                var delete = cb.createCriteriaDelete(entityClass);
+                delete.where(delete.from(entityClass).get("id").in(chunk));
+                em.createQuery(delete).executeUpdate();
+            }
             return null;
         });
     }
@@ -532,7 +479,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public boolean exists(I id) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<Long> cq = cb.createQuery(Long.class);
             Root<T> root = cq.from(entityClass);
@@ -543,7 +490,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public long count() {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<Long> cq = cb.createQuery(Long.class);
             cq.select(cb.count(cq.from(entityClass)));
@@ -558,18 +505,18 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public Optional<T> findOne(Specification<T> spec) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<T> cq = cb.createQuery(entityClass);
             Root<T> root = cq.from(entityClass);
             cq.select(root).where(spec.toPredicate(root, cq, cb));
-            return em.createQuery(cq).getResultStream().findFirst();
+            return em.createQuery(cq).setMaxResults(1).getResultList().stream().findFirst();
         });
     }
     
     @Override
     public List<T> findAll(Specification<T> spec) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<T> cq = cb.createQuery(entityClass);
             Root<T> root = cq.from(entityClass);
@@ -580,7 +527,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     
     @Override
     public long count(Specification<T> spec) {
-        return executeInTransaction(em -> {
+        return executeReadOnly(em -> {
             CriteriaBuilder cb = em.getCriteriaBuilder();
             CriteriaQuery<Long> cq = cb.createQuery(Long.class);
             Root<T> root = cq.from(entityClass);
@@ -591,27 +538,19 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
 
     @Override
     public boolean existsBy(Specification<T> spec) {
-        return count(spec) > 0;
+        return executeReadOnly(em -> QueryBuilder.within(entityClass, em).where(spec).exists());
     }
 
     @Override
     public List<T> saveAll(Collection<T> entities) {
         if (entities.isEmpty()) {
-            return Collections.emptyList();
+            return List.of();
         }
         return executeInTransaction(em -> {
+            preloadForMerge(em, entities);
             List<T> result = new ArrayList<>(entities.size());
-            int count = 0;
             for (T entity : entities) {
-                if (entity instanceof Identifiable<?> identifiable && !identifiable.isNew()) {
-                    result.add(em.merge(entity));
-                } else {
-                    em.persist(entity);
-                    result.add(entity);
-                }
-                if (++count % BATCH_SIZE == 0) {
-                    em.flush();
-                }
+                result.add(persistOrMerge(em, entity));
             }
             return result;
         });
@@ -637,15 +576,19 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
     }
 
     /**
-     * Refreshes an entity from the database, discarding any in-memory changes.
+     * Returns the current database state of an entity. The given instance is left unchanged.
      *
-     * @param entity the entity to refresh
-     * @return the refreshed entity
+     * @param entity the entity to refresh, which may be stale
+     * @return a freshly loaded instance
+     * @throws EntityNotFoundException if the row no longer exists
      */
     public T refresh(T entity) {
+        Object id = identifierOf(entity);
         return executeInTransaction(em -> {
-            T managed = em.contains(entity) ? entity : em.merge(entity);
-            em.refresh(managed);
+            T managed = em.find(entityClass, id, CacheRetrieveMode.BYPASS);
+            if (managed == null) {
+                throw new EntityNotFoundException(entityClass, id);
+            }
             return managed;
         });
     }
@@ -657,7 +600,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
      * <b>Example:</b>
      * <pre>{@code
      * User user = userRepo.withSession(session -> {
-     *     User u = session.find(User.class, 1L);
+     *     User u = session.find(User.class, 1L).orElseThrow();
      *     u.getOrders().size(); // lazy loading works!
      *     return u;
      * });
@@ -669,12 +612,7 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
      * @throws TransactionException if the transaction fails
      */
     public <R> R withSession(Function<SessionContext, R> work) {
-        EntityManager em = entityManagerFactory.createEntityManager();
-        try (em) {
-            return TransactionTemplate.inTransaction(em, open -> work.apply(new SessionContext(open, executorService)));
-        } catch (Exception e) {
-            throw TransactionTemplate.classifyException(e);
-        }
+        return new TransactionTemplate(entityManagerFactory).execute(em -> work.apply(new SessionContext(em)));
     }
 
     /**
@@ -692,13 +630,13 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
 
     /**
      * Executes read-only work within a session where the EntityManager remains open
-     * for the entire callback. No transaction is started — optimized for read operations.
+     * for the entire callback. No transaction is started, and entities are loaded read-only.
      * Lazy loading of associations works within this scope.
      * <p>
      * <b>Example:</b>
      * <pre>{@code
      * List<Order> orders = userRepo.withReadOnly(session -> {
-     *     User user = session.find(User.class, 1L);
+     *     User user = session.find(User.class, 1L).orElseThrow();
      *     return new ArrayList<>(user.getOrders()); // copy before session closes
      * });
      * }</pre>
@@ -708,24 +646,14 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
      * @return the result of the work
      */
     public <R> R withReadOnly(Function<SessionContext, R> work) {
-        EntityManager em = entityManagerFactory.createEntityManager();
-        try (em) {
-            em.setProperty("org.hibernate.readOnly", true);
-            SessionContext session = new SessionContext(em, executorService);
-            return work.apply(session);
-        } catch (Exception e) {
-            throw TransactionTemplate.classifyException(e);
-        }
+        return new TransactionTemplate(entityManagerFactory).executeReadOnly(em -> work.apply(new SessionContext(em)));
     }
 
     /**
      * Executes an action within a transaction and returns a result.
      * <p>
-     * This method handles transaction lifecycle and provides enhanced exception handling
-     * using Java 24 pattern matching. Exceptions are automatically classified and wrapped
-     * in appropriate exception types.
-     * <p>
-     * <b>Exception Handling (Pattern Matching):</b>
+     * Failures roll back the transaction and are mapped as follows; JEHibernate exceptions thrown by
+     * the action itself pass through unchanged.
      * <ul>
      *   <li>{@link PersistenceException} → {@link TransactionException}</li>
      *   <li>{@link IllegalArgumentException} → {@link ValidationException}</li>
@@ -743,14 +671,26 @@ public abstract class AbstractCrudRepository<T, I> implements QueryableRepositor
         long start = System.nanoTime();
         try (em) {
             R result = TransactionTemplate.inTransaction(em, action);
-            long durationMs = (System.nanoTime() - start) / 1_000_000;
-            if (durationMs > 500) {
-                LOGGER.warn("Slow transaction on {} took {}ms", entityClass.getSimpleName(), durationMs);
-            }
+            QueryLogger.logDuration(entityClass.getSimpleName() + " transaction", start);
             return result;
         } catch (Exception e) {
             throw TransactionTemplate.classifyException(e);
         }
+    }
+
+    /**
+     * As {@link #executeInTransaction(Function)}, for work that only reads: entities are loaded
+     * without the snapshots Hibernate needs for dirty checking. Do not modify data in {@code action}.
+     *
+     * @param <R>    the return type
+     * @param action the reading action
+     * @return the result of the action
+     */
+    protected <R> R executeReadOnly(Function<EntityManager, R> action) {
+        return executeInTransaction(em -> {
+            TransactionTemplate.markReadOnly(em);
+            return action.apply(em);
+        });
     }
     
     /**

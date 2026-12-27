@@ -43,8 +43,7 @@ public final class SchemaMultiTenantConnectionProvider implements MultiTenantCon
 
     @Override
     public void releaseAnyConnection(Connection connection) throws SQLException {
-        connection.setSchema(defaultSchema);
-        connection.close();
+        resetSchemaAndClose(connection);
     }
 
     @Override
@@ -63,9 +62,14 @@ public final class SchemaMultiTenantConnectionProvider implements MultiTenantCon
 
     @Override
     public void releaseConnection(String tenantIdentifier, Connection connection) throws SQLException {
-        // Reset before returning to the pool so the next borrower starts on the default schema.
-        connection.setSchema(defaultSchema);
-        connection.close();
+        resetSchemaAndClose(connection);
+    }
+
+    /** Resets the schema so the next borrower starts on the default; closes even if that fails. */
+    private void resetSchemaAndClose(Connection connection) throws SQLException {
+        try (connection) {
+            connection.setSchema(defaultSchema);
+        }
     }
 
     @Override

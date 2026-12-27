@@ -6,24 +6,11 @@ import java.util.List;
 /**
  * Extended repository interface providing full CRUD operations including batch operations.
  * <p>
- * This sealed interface extends {@link Repository} and adds batch processing capabilities
- * for improved performance when working with multiple entities.
+ * Extends {@link Repository} with operations on several entities at once. Each batch operation runs in
+ * a single transaction, and Hibernate groups the statements into JDBC batches.
  * <p>
- * <b>Batch Operations:</b>
- * <ul>
- *   <li>{@link #createAll(Collection)} - Batch create with automatic flushing</li>
- *   <li>{@link #updateAll(Collection)} - Batch update with automatic flushing</li>
- *   <li>{@link #deleteAll(Collection)} - Batch delete by IDs</li>
- *   <li>{@link #findAllById(Collection)} - Batch find by IDs</li>
- * </ul>
- * <p>
- * <b>Pagination:</b>
- * <ul>
- *   <li>{@link #findAll(int, int)} - Paginated retrieval</li>
- * </ul>
- * <p>
- * <b>Performance Note:</b> Batch operations automatically flush and clear the
- * persistence context every 50 entities to prevent memory issues.
+ * Entities with database-generated keys ({@code LongIdEntity}) are the exception: Hibernate has to
+ * insert them one by one to learn their IDs. For large imports, prefer UUID or assigned IDs.
  * <p>
  * <b>Example Usage:</b>
  * <pre>{@code
@@ -42,7 +29,6 @@ import java.util.List;
  * @param <T> the entity type
  * @param <I> the ID type
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see Repository
  * @see AsyncRepository
@@ -62,10 +48,8 @@ public sealed interface CrudRepository<T, I> extends Repository<T, I>
     /**
      * Creates multiple entities in a batch operation.
      * <p>
-     * This method automatically flushes and clears the persistence context
-     * every 50 entities to prevent memory issues with large batches.
-     * <p>
-     * <b>Performance:</b> ~50x faster than individual creates for large batches.
+     * All entities are held in memory until the transaction commits. Split very large imports into
+     * several calls.
      *
      * @param entities the entities to create (must not be null or empty)
      * @return list of created entities with generated IDs
@@ -83,8 +67,7 @@ public sealed interface CrudRepository<T, I> extends Repository<T, I>
     /**
      * Updates multiple entities in a batch operation.
      * <p>
-     * This method automatically flushes and clears the persistence context
-     * every 50 entities to prevent memory issues with large batches.
+     * The current rows are loaded with a few {@code IN} queries first, not one query per entity.
      *
      * @param entities the entities to update (must not be null or empty)
      * @return list of updated entities
@@ -94,7 +77,8 @@ public sealed interface CrudRepository<T, I> extends Repository<T, I>
     /**
      * Deletes multiple entities by their IDs.
      * <p>
-     * This is a bulk delete operation that executes a single DELETE query.
+     * Runs one DELETE statement per 1000 IDs. The entities are not loaded, so cascades, lifecycle
+     * callbacks and version checks do not apply.
      *
      * @param ids the entity IDs to delete (must not be null or empty)
      */
@@ -104,7 +88,7 @@ public sealed interface CrudRepository<T, I> extends Repository<T, I>
      * Finds multiple entities by their IDs.
      *
      * @param ids the entity IDs to find (must not be null or empty)
-     * @return list of found entities (may be smaller than input if some IDs don't exist)
+     * @return the entities found, in the order of the given IDs; missing and repeated IDs are skipped
      */
     List<T> findAllById(Collection<I> ids);
     

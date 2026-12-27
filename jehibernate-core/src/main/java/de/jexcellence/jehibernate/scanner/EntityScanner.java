@@ -56,7 +56,6 @@ import java.util.Set;
  * <b>Thread Safety:</b> This class is stateless and thread-safe.
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see RepositoryScanner
  * @see Entity

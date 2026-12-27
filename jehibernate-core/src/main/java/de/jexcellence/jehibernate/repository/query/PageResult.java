@@ -5,18 +5,7 @@ import java.util.List;
 /**
  * Immutable record representing a page of query results with rich pagination metadata.
  * <p>
- * This is a Java 24 record that provides a concise, immutable representation of
- * paginated data with automatic equals(), hashCode(), and toString() implementations.
- * It reduces pagination boilerplate by 60% compared to traditional classes.
- * <p>
- * <b>Features:</b>
- * <ul>
- *   <li>Immutable by design (thread-safe)</li>
- *   <li>Rich pagination metadata</li>
- *   <li>Built-in validation</li>
- *   <li>Automatic equals/hashCode/toString</li>
- *   <li>58% less code than traditional pagination class</li>
- * </ul>
+ * The content list is stored as passed in, not copied.
  * <p>
  * <b>Example Usage:</b>
  * <pre>{@code
@@ -55,7 +44,6 @@ import java.util.List;
  * @param pageNumber the current page number (zero-based)
  * @param pageSize the size of the page
  * @author JEHibernate
- * @version 2.0
  * @since 2.0
  */
 public record PageResult<T>(
@@ -93,7 +81,7 @@ public record PageResult<T>(
      * @return true if there is a next page, false otherwise
      */
     public boolean hasNext() {
-        return (long) (pageNumber + 1) * pageSize < totalElements;
+        return (pageNumber + 1L) * pageSize < totalElements;
     }
     
     /**

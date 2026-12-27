@@ -6,6 +6,7 @@ import de.jexcellence.jehibernate.entity.base.LongIdEntity;
 import de.jexcellence.jehibernate.migration.MigrationConfig;
 import de.jexcellence.jehibernate.migration.MigrationTool;
 import de.jexcellence.jehibernate.pool.PoolHealth;
+import de.jexcellence.jehibernate.repository.base.AbstractCachedRepository;
 import de.jexcellence.jehibernate.repository.base.AbstractCrudRepository;
 import de.jexcellence.jehibernate.tenant.MultiTenancyConfig;
 import de.jexcellence.jehibernate.tenant.TenantContext;
@@ -17,7 +18,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,6 +49,16 @@ class TenantNote extends LongIdEntity {
 class TenantNoteRepository extends AbstractCrudRepository<TenantNote, Long> {
     TenantNoteRepository(ExecutorService executor, EntityManagerFactory emf, Class<TenantNote> entityClass) {
         super(executor, emf, entityClass);
+    }
+}
+
+class CachedTenantNoteRepository extends AbstractCachedRepository<TenantNote, Long, String> {
+    CachedTenantNoteRepository(ExecutorService executor, EntityManagerFactory emf) {
+        super(executor, emf, TenantNote::getText);
+    }
+
+    CachedTenantNoteRepository(ExecutorService executor, EntityManagerFactory emf, Duration refreshAfterWrite) {
+        super(executor, emf, TenantNote::getText, CacheConfig.builder().refreshAfterWrite(refreshAfterWrite).build());
     }
 }
 
@@ -139,5 +154,54 @@ class DiscriminatorMultiTenancyTest {
         assertThat(health.available()).isTrue();
         // One shared pool, bounded by the default maximumPoolSize (10) — not one pool per tenant.
         assertThat(health.totalConnections()).isBetween(0, 10);
+    }
+
+    @Test
+    void asyncOperationsUseTheTenantOfTheCaller() {
+        try (var ignored = TenantContext.open("acme")) {
+            noteRepo.createAsync(new TenantNote("acme note")).join();
+        }
+        CompletableFuture<List<TenantNote>> globexNotes;
+        try (var ignored = TenantContext.open("globex")) {
+            noteRepo.createAsync(new TenantNote("globex note")).join();
+            globexNotes = noteRepo.query().listAsync();
+        }
+
+        assertThat(globexNotes.join()).extracting(TenantNote::getText).containsExactly("globex note");
+        assertThat(noteRepo.findAllAsync()).failsWithin(Duration.ofSeconds(10));
+    }
+
+    @Test
+    void cachedEntitiesAreInvisibleToOtherTenants() {
+        var cached = jeHibernate.repositories().get(CachedTenantNoteRepository.class);
+        Long acmeId;
+        try (var ignored = TenantContext.open("acme")) {
+            acmeId = cached.create(new TenantNote("shared key")).getId();
+            assertThat(cached.findById(acmeId)).isPresent();
+        }
+        try (var ignored = TenantContext.open("globex")) {
+            assertThat(cached.findById(acmeId)).isEmpty();
+            assertThat(cached.findByKey("shared key")).isEmpty();
+            assertThat(cached.findByKey("text", "shared key")).isEmpty();
+            assertThat(cached.getCachedById()).isEmpty();
+        }
+    }
+
+    @Test
+    void backgroundRefreshReloadsWithinTheTenant() throws InterruptedException {
+        var refreshing = new CachedTenantNoteRepository(ForkJoinPool.commonPool(),
+            jeHibernate.getEntityManagerFactory(), Duration.ofMillis(50));
+        try (var ignored = TenantContext.open("acme")) {
+            TenantNote note = refreshing.create(new TenantNote("before"));
+            jeHibernate.transactionTemplate().executeVoid(em ->
+                em.createQuery("update TenantNote set text = 'after'").executeUpdate());
+
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (!refreshing.findByIdOrThrow(note.getId()).getText().equals("after")
+                && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(refreshing.findByIdOrThrow(note.getId()).getText()).isEqualTo("after");
+        }
     }
 }

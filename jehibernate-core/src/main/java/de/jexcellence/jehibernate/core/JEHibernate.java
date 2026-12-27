@@ -8,8 +8,8 @@ import de.jexcellence.jehibernate.pool.PoolHealth;
 import de.jexcellence.jehibernate.repository.manager.RepositoryRegistry;
 import de.jexcellence.jehibernate.scanner.EntityScanner;
 import de.jexcellence.jehibernate.session.SessionContext;
+import de.jexcellence.jehibernate.tenant.TenantContext;
 import de.jexcellence.jehibernate.transaction.TransactionTemplate;
-import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,25 +19,15 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * Main entry point for JEHibernate - a modern Java 24 Hibernate/JPA utility library.
+ * Main entry point for JEHibernate.
  * <p>
- * JEHibernate provides a fluent, zero-configuration approach to working with Hibernate/JPA,
- * featuring automatic entity and repository scanning, virtual thread support, and modern
- * Java 24 features for dramatically reduced boilerplate code.
- * <p>
- * <b>Key Features:</b>
- * <ul>
- *   <li>Zero-configuration entity and repository scanning</li>
- *   <li>Fluent configuration API</li>
- *   <li>Virtual threads by default for optimal concurrency</li>
- *   <li>Automatic repository registration and dependency injection</li>
- *   <li>Java 24 features: sealed interfaces, pattern matching, records</li>
- *   <li>65.7% average boilerplate code reduction</li>
- * </ul>
+ * Sets up Hibernate with a connection pool, finds entities and repositories in the given packages, and
+ * runs schema migrations if Flyway or Liquibase is on the classpath.
  * <p>
  * <b>Quick Start Example:</b>
  * <pre>{@code
@@ -80,7 +70,6 @@ import java.util.function.Function;
  * should be used with try-with-resources or explicitly closed when done.
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see Builder
  * @see RepositoryRegistry
@@ -90,7 +79,8 @@ import java.util.function.Function;
 public final class JEHibernate implements AutoCloseable {
     
     private static final Logger LOGGER = LoggerFactory.getLogger(JEHibernate.class);
-    
+    private static final long SHUTDOWN_TIMEOUT_SECONDS = 10;
+
     private final EntityManagerFactory entityManagerFactory;
     private final RepositoryRegistry repositoryRegistry;
     private final ExecutorService executorService;
@@ -99,13 +89,9 @@ public final class JEHibernate implements AutoCloseable {
     private final boolean ownsDataSource;
 
     private JEHibernate(Builder builder) {
-        if (builder.executorService != null) {
-            this.executorService = builder.executorService;
-            this.ownsExecutor = false;
-        } else {
-            this.executorService = createDefaultExecutor();
-            this.ownsExecutor = true;
-        }
+        this.ownsExecutor = builder.executorService == null;
+        this.executorService = TenantContext.propagating(
+            ownsExecutor ? createDefaultExecutor() : builder.executorService);
 
         if (builder.autoScan && builder.basePackages.length > 0) {
             Set<Class<?>> entities = EntityScanner.scan(builder.basePackages);
@@ -119,9 +105,14 @@ public final class JEHibernate implements AutoCloseable {
         this.repositoryRegistry = new RepositoryRegistry(this.executorService, this.entityManagerFactory);
         
         if (builder.autoScan && builder.basePackages.length > 0) {
-            this.repositoryRegistry.scanAndRegister(builder.basePackages);
+            try {
+                this.repositoryRegistry.scanAndRegister(builder.basePackages);
+            } catch (RuntimeException e) {
+                close();
+                throw e;
+            }
         }
-        
+
         LOGGER.info("JEHibernate initialized successfully");
     }
     
@@ -257,7 +248,7 @@ public final class JEHibernate implements AutoCloseable {
      * <b>Example:</b>
      * <pre>{@code
      * User user = jeHibernate.withSession(session -> {
-     *     User u = session.find(User.class, 1L);
+     *     User u = session.find(User.class, 1L).orElseThrow();
      *     u.getOrders().size(); // lazy loading works
      *     return u;
      * });
@@ -269,12 +260,7 @@ public final class JEHibernate implements AutoCloseable {
      * @throws TransactionException if the transaction fails
      */
     public <R> R withSession(Function<SessionContext, R> work) {
-        EntityManager em = entityManagerFactory.createEntityManager();
-        try (em) {
-            return TransactionTemplate.inTransaction(em, open -> work.apply(new SessionContext(open, executorService)));
-        } catch (Exception e) {
-            throw TransactionTemplate.classifyException(e);
-        }
+        return transactionTemplate().execute(em -> work.apply(new SessionContext(em)));
     }
 
     /**
@@ -298,14 +284,7 @@ public final class JEHibernate implements AutoCloseable {
      * @return the result of the work
      */
     public <R> R withReadOnly(Function<SessionContext, R> work) {
-        EntityManager em = entityManagerFactory.createEntityManager();
-        try (em) {
-            em.setProperty("org.hibernate.readOnly", true);
-            SessionContext session = new SessionContext(em, executorService);
-            return work.apply(session);
-        } catch (Exception e) {
-            throw TransactionTemplate.classifyException(e);
-        }
+        return transactionTemplate().executeReadOnly(em -> work.apply(new SessionContext(em)));
     }
 
     /**
@@ -327,25 +306,38 @@ public final class JEHibernate implements AutoCloseable {
      * Closes JEHibernate and releases all resources.
      * <p>
      * This method:
-     * <ul>
+     * <ol>
+     *   <li>Shuts down the ExecutorService (if owned) and waits up to 10 seconds for running
+     *       {@code *Async} operations, so that writes started just before shutdown are not lost</li>
      *   <li>Closes the EntityManagerFactory</li>
-     *   <li>Shuts down the ExecutorService (if owned)</li>
-     *   <li>Releases all database connections</li>
-     * </ul>
+     *   <li>Closes the connection pool (if owned)</li>
+     * </ol>
      * <p>
      * After calling close(), this instance should not be used anymore.
      */
     @Override
     public void close() {
+        if (ownsExecutor) {
+            shutDownExecutor();
+        }
         if (entityManagerFactory.isOpen()) {
             entityManagerFactory.close();
             LOGGER.info("EntityManagerFactory closed");
         }
         closeDataSourceQuietly();
-        if (ownsExecutor && !executorService.isShutdown()) {
-            executorService.shutdown();
-            LOGGER.info("ExecutorService shut down");
+    }
+
+    private void shutDownExecutor() {
+        executorService.shutdown();
+        try {
+            if (executorService.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                return;
+            }
+            LOGGER.warn("Async operations still running after {}s; interrupting them", SHUTDOWN_TIMEOUT_SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
+        executorService.shutdownNow();
     }
 
     /**

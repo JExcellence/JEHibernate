@@ -1,11 +1,13 @@
 package de.jexcellence.jehibernate.transaction;
 
+import de.jexcellence.jehibernate.exception.JEHibernateException;
 import de.jexcellence.jehibernate.exception.TransactionException;
 import de.jexcellence.jehibernate.exception.ValidationException;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.persistence.EntityTransaction;
 import jakarta.persistence.PersistenceException;
+import org.hibernate.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -96,6 +98,9 @@ public final class TransactionTemplate {
         } catch (Exception e) {
             rollbackQuietly(tx);
             throw classifyException(e);
+        } catch (Error e) {
+            rollbackQuietly(tx);
+            throw e;
         }
     }
 
@@ -113,8 +118,8 @@ public final class TransactionTemplate {
     }
 
     /**
-     * Executes a read-only operation without explicit transaction management.
-     * Optimized for read operations — no transaction begin/commit overhead.
+     * Executes a read-only operation without explicit transaction management. Entities are loaded
+     * {@linkplain #markReadOnly(EntityManager) read-only}.
      *
      * @param <T>    the return type
      * @param action the read-only action to execute
@@ -123,11 +128,23 @@ public final class TransactionTemplate {
     public <T> T executeReadOnly(Function<EntityManager, T> action) {
         EntityManager em = entityManagerFactory.createEntityManager();
         try (em) {
-            em.setProperty("org.hibernate.readOnly", true);
+            markReadOnly(em);
             return action.apply(em);
         } catch (Exception e) {
             throw classifyException(e);
         }
+    }
+
+    /**
+     * Makes {@code em} load entities read-only: Hibernate keeps no snapshot for dirty checking, so
+     * each entity costs about half the memory and nothing at flush time. Changes to entities loaded
+     * this way are not written back. Once detached they behave like any other detached entity and can
+     * be merged.
+     *
+     * @param em an open EntityManager
+     */
+    public static void markReadOnly(EntityManager em) {
+        em.unwrap(Session.class).setDefaultReadOnly(true);
     }
 
     /**
@@ -154,11 +171,11 @@ public final class TransactionTemplate {
     }
 
     /**
-     * Classifies an exception using pattern matching for clean error handling.
+     * Maps an exception to the JEHibernate hierarchy. Exceptions that already belong to it (such as
+     * an {@code EntityNotFoundException} thrown inside a session callback) are returned as is.
      */
     public static RuntimeException classifyException(Exception e) {
-        if (e instanceof TransactionException te) return te;
-        if (e instanceof ValidationException ve) return ve;
+        if (e instanceof JEHibernateException je) return je;
         if (e instanceof PersistenceException pe) return new TransactionException("Persistence operation failed", pe);
         if (e instanceof IllegalArgumentException iae) return new ValidationException("Invalid argument provided", iae);
         if (e instanceof RuntimeException re) return new TransactionException("Transaction failed", re);

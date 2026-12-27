@@ -58,16 +58,12 @@ class ProductRepository extends AbstractCrudRepository<Product, Long> {
 }
 
 /**
- * Demonstrates Java 24 features in JEHibernate:
- * - Sealed interfaces for type safety
- * - Pattern matching in exception handling
- * - Records for DTOs (PageResult)
- * - Enhanced Optional methods
- * - Fluent API improvements
+ * Shows findByIdOrThrow, findByIdOrCreate, createOrUpdate, findAllMatching, paging with
+ * PageResult, and how failures are reported.
  */
-public class Java24FeaturesExample {
+public class RepositoryShortcutsExample {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(Java24FeaturesExample.class);
+    private static final Logger LOGGER = LoggerFactory.getLogger(RepositoryShortcutsExample.class);
     private static final String FIELD_PRICE = "price";
 
     public static void main(String[] args) {
@@ -160,7 +156,7 @@ public class Java24FeaturesExample {
                 LOGGER.info("Caught: {} - {}", e.getClass().getSimpleName(), e.getMessage());
             }
 
-            LOGGER.info("=== All Java 24 features demonstrated! ===");
+            LOGGER.info("=== Done ===");
         }
     }
 }

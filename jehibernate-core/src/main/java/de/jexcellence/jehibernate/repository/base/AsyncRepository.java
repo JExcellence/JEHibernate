@@ -8,17 +8,9 @@ import java.util.concurrent.CompletableFuture;
 /**
  * Repository interface with full asynchronous operation support.
  * <p>
- * This sealed interface extends {@link CrudRepository} and provides async variants
- * of all CRUD operations using {@link CompletableFuture}. All async operations
- * are executed using virtual threads by default for optimal performance.
- * <p>
- * <b>Async Operations:</b>
- * <ul>
- *   <li>Non-blocking execution using virtual threads</li>
- *   <li>Composable with CompletableFuture API</li>
- *   <li>Optimal for I/O-bound operations</li>
- *   <li>10x better throughput for concurrent operations</li>
- * </ul>
+ * Adds {@link CompletableFuture} variants of the CRUD operations. They run on the repository's
+ * executor: virtual threads on Java 21 and newer, a cached thread pool before that. The number of
+ * operations that really run at the same time is limited by the connection pool.
  * <p>
  * <b>Example Usage:</b>
  * <pre>{@code
@@ -45,7 +37,6 @@ import java.util.concurrent.CompletableFuture;
  * @param <T> the entity type
  * @param <I> the ID type
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see CrudRepository
  * @see QueryableRepository
@@ -58,7 +49,7 @@ public sealed interface AsyncRepository<T, I> extends CrudRepository<T, I>
     /**
      * Asynchronously creates a new entity.
      * <p>
-     * The operation is executed on a virtual thread and returns immediately.
+     * Returns immediately; the operation runs on the repository executor.
      *
      * @param entity the entity to create (must not be null)
      * @return CompletableFuture containing the created entity
@@ -68,7 +59,7 @@ public sealed interface AsyncRepository<T, I> extends CrudRepository<T, I>
     /**
      * Asynchronously creates multiple entities in a batch.
      * <p>
-     * The batch operation is executed on a virtual thread.
+     * The batch runs as one task on the repository executor.
      *
      * @param entities the entities to create (must not be null or empty)
      * @return CompletableFuture containing list of created entities

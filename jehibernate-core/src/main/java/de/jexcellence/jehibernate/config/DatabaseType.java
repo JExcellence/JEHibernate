@@ -32,7 +32,6 @@ package de.jexcellence.jehibernate.config;
  * }</pre>
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see DatabaseConfig
  * @see ConfigurationBuilder

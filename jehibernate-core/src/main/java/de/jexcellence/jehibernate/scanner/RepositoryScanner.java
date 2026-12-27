@@ -1,5 +1,6 @@
 package de.jexcellence.jehibernate.scanner;
 
+import de.jexcellence.jehibernate.repository.base.EntityTypeResolver;
 import de.jexcellence.jehibernate.repository.base.Repository;
 import de.jexcellence.jehibernate.repository.manager.RepositoryRegistry;
 import org.reflections.Reflections;
@@ -10,8 +11,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Modifier;
-import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.Type;
 import java.net.URL;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -58,7 +57,6 @@ import java.util.Set;
  * <b>Thread Safety:</b> This class is stateless and thread-safe.
  *
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see EntityScanner
  * @see RepositoryRegistry
@@ -117,12 +115,14 @@ public final class RepositoryScanner {
         final Map<Class<?>, Class<?>> result = new HashMap<>();
         for (final Class<?> repoClass : repoClasses) {
             if (isConcreteRepository(repoClass)) {
-                final Class<?> entityClass = extractEntityClass(repoClass);
-                if (entityClass != null) {
-                    result.put(repoClass, entityClass);
-                    LOGGER.debug("Found repository: {} for entity: {}",
-                        repoClass.getSimpleName(), entityClass.getSimpleName());
-                }
+                EntityTypeResolver.resolve(repoClass).ifPresentOrElse(
+                    entityClass -> {
+                        result.put(repoClass, entityClass);
+                        LOGGER.debug("Found repository: {} for entity: {}",
+                            repoClass.getSimpleName(), entityClass.getSimpleName());
+                    },
+                    () -> LOGGER.warn("Skipping repository {}: its entity type is not bound by its generic "
+                        + "superclass. Register it explicitly with RepositoryRegistry.register().", repoClass.getName()));
             }
         }
         return result;
@@ -130,36 +130,5 @@ public final class RepositoryScanner {
 
     private static boolean isConcreteRepository(Class<?> clazz) {
         return !clazz.isInterface() && !Modifier.isAbstract(clazz.getModifiers());
-    }
-
-    private static Class<?> extractEntityClass(Class<?> repositoryClass) {
-        Type genericSuperclass = repositoryClass.getGenericSuperclass();
-        if (genericSuperclass instanceof ParameterizedType parameterizedType) {
-            Class<?> fromSuper = extractFirstTypeArg(parameterizedType);
-            if (fromSuper != null) return fromSuper;
-        }
-        for (Type genericInterface : repositoryClass.getGenericInterfaces()) {
-            if (genericInterface instanceof ParameterizedType parameterizedType) {
-                Class<?> fromIface = extractEntityFromInterface(parameterizedType);
-                if (fromIface != null) return fromIface;
-            }
-        }
-        return null;
-    }
-
-    private static Class<?> extractFirstTypeArg(ParameterizedType parameterizedType) {
-        Type[] typeArguments = parameterizedType.getActualTypeArguments();
-        if (typeArguments.length > 0 && typeArguments[0] instanceof Class<?> c) {
-            return c;
-        }
-        return null;
-    }
-
-    private static Class<?> extractEntityFromInterface(ParameterizedType parameterizedType) {
-        Type rawType = parameterizedType.getRawType();
-        if (rawType instanceof Class<?> rawClass && Repository.class.isAssignableFrom(rawClass)) {
-            return extractFirstTypeArg(parameterizedType);
-        }
-        return null;
     }
 }

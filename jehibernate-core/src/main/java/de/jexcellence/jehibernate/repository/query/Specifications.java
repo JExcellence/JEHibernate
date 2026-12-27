@@ -36,7 +36,7 @@ import java.util.Collection;
  * 
  * <h2>Supported Operations:</h2>
  * <ul>
- *   <li>Equality: {@code equal}, {@code notEqual}</li>
+ *   <li>Equality: {@code equalTo}, {@code notEqualTo}</li>
  *   <li>Null checks: {@code isNull}, {@code isNotNull}</li>
  *   <li>String matching: {@code like}</li>
  *   <li>Comparisons: {@code greaterThan}, {@code lessThan}, {@code greaterThanOrEqual}, {@code lessThanOrEqual}</li>
@@ -61,11 +61,11 @@ public final class Specifications {
      *
      * @param <T>   the entity type
      * @param field the field name (supports nested properties with dot notation)
-     * @param value the expected value
+     * @param value the expected value; {@code null} matches rows where the field is {@code NULL}
      * @return a specification for the equality condition
      */
     public static <T> Specification<T> equalTo(String field, Object value) {
-        return (root, query, cb) -> cb.equal(resolvePath(root, field), value);
+        return value == null ? isNull(field) : (root, query, cb) -> cb.equal(resolvePath(root, field), value);
     }
 
     /**
@@ -76,11 +76,11 @@ public final class Specifications {
      *
      * @param <T>   the entity type
      * @param field the field name
-     * @param value the value to compare
+     * @param value the value to compare; {@code null} matches rows where the field is not {@code NULL}
      * @return a specification for the inequality condition
      */
     public static <T> Specification<T> notEqualTo(String field, Object value) {
-        return (root, query, cb) -> cb.notEqual(resolvePath(root, field), value);
+        return value == null ? isNotNull(field) : (root, query, cb) -> cb.notEqual(resolvePath(root, field), value);
     }
     
     /**

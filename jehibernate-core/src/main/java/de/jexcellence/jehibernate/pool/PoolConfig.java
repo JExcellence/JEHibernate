@@ -96,9 +96,10 @@ public record PoolConfig(
         // Precedence for the pool size: jehibernate.pool.maximumPoolSize > legacy
         // hibernate.connection.pool_size > base default.
         int legacyOrBaseMaxPoolSize = intProp(props, LEGACY_POOL_SIZE, base.maximumPoolSize);
+        int maximumPoolSize = intProp(props, KEY_MAX_POOL_SIZE, legacyOrBaseMaxPoolSize);
         return new PoolConfig(
-            intProp(props, KEY_MAX_POOL_SIZE, legacyOrBaseMaxPoolSize),
-            intProp(props, KEY_MIN_IDLE, base.minimumIdle),
+            maximumPoolSize,
+            intProp(props, KEY_MIN_IDLE, Math.min(base.minimumIdle, maximumPoolSize)),
             longProp(props, KEY_IDLE_TIMEOUT, base.idleTimeoutMillis),
             longProp(props, KEY_CONNECTION_TIMEOUT, base.connectionTimeoutMillis),
             longProp(props, KEY_MAX_LIFETIME, base.maxLifetimeMillis),
@@ -131,8 +132,9 @@ public record PoolConfig(
      * Mutable builder seeded from {@link #defaults()}; override only what you need.
      */
     public static final class Builder {
+        private final int defaultMinimumIdle;
         private int maximumPoolSize;
-        private int minimumIdle;
+        private Integer minimumIdle;
         private long idleTimeoutMillis;
         private long connectionTimeoutMillis;
         private long maxLifetimeMillis;
@@ -141,7 +143,7 @@ public record PoolConfig(
 
         private Builder(PoolConfig seed) {
             this.maximumPoolSize = seed.maximumPoolSize;
-            this.minimumIdle = seed.minimumIdle;
+            this.defaultMinimumIdle = seed.minimumIdle;
             this.idleTimeoutMillis = seed.idleTimeoutMillis;
             this.connectionTimeoutMillis = seed.connectionTimeoutMillis;
             this.maxLifetimeMillis = seed.maxLifetimeMillis;
@@ -187,7 +189,7 @@ public record PoolConfig(
         public PoolConfig build() {
             return new PoolConfig(
                 maximumPoolSize,
-                minimumIdle,
+                minimumIdle != null ? minimumIdle : Math.min(defaultMinimumIdle, maximumPoolSize),
                 idleTimeoutMillis,
                 connectionTimeoutMillis,
                 maxLifetimeMillis,

@@ -3,7 +3,7 @@ package de.jexcellence.jehibernate.config;
 /**
  * Immutable configuration record for database connection settings.
  * <p>
- * This Java 24 record provides a type-safe, immutable way to configure database
+ * This record provides a type-safe, immutable way to configure database
  * connections with automatic validation and a fluent builder API.
  * <p>
  * <b>Features:</b>
@@ -37,7 +37,6 @@ package de.jexcellence.jehibernate.config;
  * @param driver the JDBC driver class name
  * @param dialect the Hibernate dialect class name
  * @author JEHibernate
- * @version 2.0
  * @since 1.0
  * @see DatabaseType
  * @see ConfigurationBuilder
